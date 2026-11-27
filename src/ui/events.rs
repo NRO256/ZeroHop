@@ -132,6 +132,8 @@ pub(crate) fn drain_app_events(hwnd: HWND) {
                     state.status = zerohop::domain::model::UserStatus::Online;
                     state.active_thread = ThreadKey::Broadcast;
                     state.peers.clear();
+                    state.active_transfers.clear();
+                    state.logout_initiated_while_locked = false;
                     state.total_log_bytes = 0;
                     state.last_lv_count = 0;
 
@@ -578,7 +580,7 @@ pub(crate) fn drain_app_events(hwnd: HWND) {
             }
             AppEvent::FileTransferProgress {
                 transfer_id,
-                peer_id: _,
+                peer_id,
                 filename,
                 is_sending,
                 transferred_bytes,
@@ -588,7 +590,18 @@ pub(crate) fn drain_app_events(hwnd: HWND) {
                     if state.app_state != AppStateKind::LoggedIn {
                         return;
                     }
-                    state.active_transfer = Some(ActiveUiTransfer { transfer_id });
+                    if !state
+                        .active_transfers
+                        .iter()
+                        .any(|t| t.transfer_id == transfer_id)
+                    {
+                        state.active_transfers.push(ActiveUiTransfer {
+                            transfer_id,
+                            peer_id,
+                            filename: filename.clone(),
+                            is_sending,
+                        });
+                    }
                     let pct = transferred_bytes
                         .saturating_mul(100)
                         .checked_div(total_bytes)
@@ -614,20 +627,20 @@ pub(crate) fn drain_app_events(hwnd: HWND) {
                 message,
             } => {
                 with_ui_and_state_mut(|handles, state| {
-                    if state
-                        .active_transfer
-                        .as_ref()
-                        .is_some_and(|t| t.transfer_id == transfer_id)
-                    {
-                        state.active_transfer = None;
-                    }
+                    state
+                        .active_transfers
+                        .retain(|t| t.transfer_id != transfer_id);
+                    state
+                        .pending_file_offers
+                        .retain(|o| o.transfer_id != transfer_id);
                     if state.app_state == AppStateKind::LoggedIn {
                         let prefix = if ok { "完了" } else { "中断" };
-                        set_notice_text(
-                            handles,
-                            state,
-                            &format!("[ファイル{prefix}] {filename}: {message}"),
-                        );
+                        let text = if filename.is_empty() {
+                            format!("[ファイル{prefix}] {message}")
+                        } else {
+                            format!("[ファイル{prefix}] {filename}: {message}")
+                        };
+                        set_notice_text(handles, state, &text);
                         sync_file_transfer_button(handles, state);
                     }
                 });
@@ -643,7 +656,8 @@ pub(crate) fn drain_app_events(hwnd: HWND) {
             }
             AppEvent::LogoutCompleted => {
                 let post = with_ui_and_state_mut(|handles, state| {
-                    let was_locked = state.app_state == AppStateKind::Locked;
+                    let was_locked = state.app_state == AppStateKind::Locked
+                        || state.logout_initiated_while_locked;
                     let kill_debounce = state.delivery_debounce_timer_active;
                     play_sound_if_allowed(
                         &mut state.sound,
@@ -683,7 +697,8 @@ pub(crate) fn drain_app_events(hwnd: HWND) {
             }
             AppEvent::ShutdownReady => {
                 let exit_info = with_ui_and_state_mut(|handles, state| {
-                    let was_locked = state.app_state == AppStateKind::Locked;
+                    let was_locked = state.app_state == AppStateKind::Locked
+                        || state.logout_initiated_while_locked;
                     let kill_debounce = state.delivery_debounce_timer_active;
                     let cfg = state.config.clone();
                     remove_tray_icon(hwnd, &mut state.tray_icon_added);

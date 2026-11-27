@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::domain::model::{
     DELETED_MESSAGE_PLACEHOLDER, InMemoryChatMessage, MAX_MESSAGES_PER_THREAD, ThreadKey,
@@ -24,7 +24,7 @@ pub struct SearchHit {
 }
 
 fn summarize_preview(body: &str, max_chars: usize) -> String {
-    let single_line = body.replace(['\r', '\n'], " ");
+    let single_line = Zeroizing::new(body.replace(['\r', '\n'], " "));
     let mut out = String::new();
     for (count, ch) in single_line.chars().enumerate() {
         if count >= max_chars {
@@ -256,6 +256,29 @@ impl SessionLog {
         true
     }
 
+    pub fn refresh_message_timestamp(
+        &mut self,
+        thread: &ThreadKey,
+        message_id: &str,
+        new_timestamp: i64,
+    ) -> bool {
+        let Some(queue) = self.threads.get_mut(thread) else {
+            return false;
+        };
+        let Some(stored) = queue
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.message.message_id == message_id)
+        else {
+            return false;
+        };
+        if stored.message.is_deleted {
+            return false;
+        }
+        stored.message.timestamp = new_timestamp;
+        true
+    }
+
     fn apply_byte_delta(&mut self, delta: isize) {
         if delta >= 0 {
             self.current_total_bytes = self.current_total_bytes.saturating_add(delta as usize);
@@ -336,7 +359,7 @@ impl SessionLog {
         if trimmed.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let needle = trimmed.to_lowercase();
+        let needle = Zeroizing::new(trimmed.to_lowercase());
         let mut hits: Vec<(u64, SearchHit)> = Vec::new();
 
         match thread_filter {
@@ -346,8 +369,11 @@ impl SessionLog {
                         if stored.message.is_deleted {
                             continue;
                         }
-                        if stored.message.body.to_lowercase().contains(&needle)
-                            || stored.message.sender_name.to_lowercase().contains(&needle)
+                        let body_lower = Zeroizing::new(stored.message.body.to_lowercase());
+                        let sender_lower =
+                            Zeroizing::new(stored.message.sender_name.to_lowercase());
+                        if body_lower.contains(needle.as_str())
+                            || sender_lower.contains(needle.as_str())
                         {
                             hits.push((
                                 stored.seq,
@@ -369,8 +395,11 @@ impl SessionLog {
                         if stored.message.is_deleted {
                             continue;
                         }
-                        if stored.message.body.to_lowercase().contains(&needle)
-                            || stored.message.sender_name.to_lowercase().contains(&needle)
+                        let body_lower = Zeroizing::new(stored.message.body.to_lowercase());
+                        let sender_lower =
+                            Zeroizing::new(stored.message.sender_name.to_lowercase());
+                        if body_lower.contains(needle.as_str())
+                            || sender_lower.contains(needle.as_str())
                         {
                             hits.push((
                                 stored.seq,
@@ -636,5 +665,18 @@ mod tests {
 
         // 二重削除は false
         assert!(!log.mark_message_deleted(&ThreadKey::Broadcast, "m-secret", "alice-id"));
+    }
+
+    #[test]
+    fn refresh_message_timestamp_updates_non_deleted_message() {
+        let mut log = SessionLog::new(1024 * 1024);
+        log.push_message(ThreadKey::Broadcast, make_msg("m1", "retry target", 100))
+            .unwrap();
+        assert!(log.refresh_message_timestamp(&ThreadKey::Broadcast, "m1", 500));
+        assert_eq!(
+            log.get_message(&ThreadKey::Broadcast, 0).unwrap().timestamp,
+            500
+        );
+        assert!(!log.refresh_message_timestamp(&ThreadKey::Broadcast, "missing", 600));
     }
 }

@@ -206,6 +206,10 @@ enum InternalMsg {
     UnlockCheckFinished {
         candidate: Option<Zeroizing<[u8; 32]>>,
     },
+    FileOfferPrepared {
+        transfer_id: String,
+        result: Result<(u64, String), String>,
+    },
     FileOfferSendFinished {
         transfer_id: String,
         result: Result<(), String>,
@@ -215,6 +219,10 @@ enum InternalMsg {
         transferred_bytes: u64,
     },
     FileStreamSendFinished {
+        transfer_id: String,
+        result: Result<(), String>,
+    },
+    FileFinalizeFinished {
         transfer_id: String,
         result: Result<(), String>,
     },
@@ -248,6 +256,7 @@ struct ActiveSession {
     outbound_transfers: HashMap<String, OutboundTransferState>,
     pending_inbound_offers: HashMap<String, PendingInboundOffer>,
     active_inbound_transfers: HashMap<String, ActiveInboundTransfer>,
+    pending_early_deletes: HashMap<(String, String), Instant>,
 }
 
 impl ActiveSession {
@@ -303,10 +312,18 @@ impl ActiveSession {
         }
         self.pending_inbound_offers.clear();
         self.active_inbound_transfers.clear();
+        for ((mut sid, mut mid), _) in self.pending_early_deletes.drain() {
+            sid.zeroize();
+            mid.zeroize();
+        }
         self.peers.clear_all();
         self.replay.clear();
         self.udp_seq_tracker.clear();
         self.hello_seq_tracker.clear();
+        self.recent_hello_sent.clear();
+        for (mut pid, _) in self.recent_peer_hello_sent.drain() {
+            pid.zeroize();
+        }
         self.keys.zeroize_now();
     }
 }
@@ -875,6 +892,7 @@ impl Coordinator {
             outbound_transfers: HashMap::new(),
             pending_inbound_offers: HashMap::new(),
             active_inbound_transfers: HashMap::new(),
+            pending_early_deletes: HashMap::new(),
         });
 
         self.set_state(AppStateKind::LoggedIn);
@@ -913,11 +931,14 @@ impl Coordinator {
             }
             InternalMsg::TcpInbound(ev) => match ev {
                 InboundTcpEvent::Payload(msg) => self.handle_inbound_tcp(msg, internal_tx),
-                InboundTcpEvent::FileChunk(chunk) => self.handle_inbound_file_chunk(chunk),
+                InboundTcpEvent::FileChunk(chunk) => {
+                    self.handle_inbound_file_chunk(chunk, internal_tx)
+                }
                 InboundTcpEvent::FileStreamClosed {
-                    peer_ip: _,
+                    peer_ip,
+                    sender_id,
                     transfer_id,
-                } => self.handle_inbound_file_stream_closed(&transfer_id),
+                } => self.handle_inbound_file_stream_closed(peer_ip, &sender_id, &transfer_id),
                 InboundTcpEvent::Anomaly(anom) => self.emit_anomaly(anom),
             },
             InternalMsg::BeaconTick => {
@@ -1017,6 +1038,12 @@ impl Coordinator {
                 }
                 self.emit(AppEvent::ScreenUnlockResult { ok });
             }
+            InternalMsg::FileOfferPrepared {
+                transfer_id,
+                result,
+            } => {
+                self.handle_file_offer_prepared(&transfer_id, result, internal_tx);
+            }
             InternalMsg::FileOfferSendFinished {
                 transfer_id,
                 result,
@@ -1050,6 +1077,12 @@ impl Coordinator {
                 result,
             } => {
                 self.handle_file_stream_send_finished(&transfer_id, result);
+            }
+            InternalMsg::FileFinalizeFinished {
+                transfer_id,
+                result,
+            } => {
+                self.handle_file_finalize_finished(&transfer_id, result);
             }
         }
     }

@@ -115,6 +115,10 @@ impl SearchHandler {
 
 impl Drop for SearchHandler {
     fn drop(&mut self) {
+        for (mut id, mut name) in self.peer_names.drain(..) {
+            id.zeroize();
+            name.zeroize();
+        }
         for mut h in self.hits.drain(..) {
             h.zeroize();
         }

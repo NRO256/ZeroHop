@@ -23,8 +23,17 @@ use crate::network::udp_discovery::{
 
 const MAX_PEER_SEQ_TRACKED: usize = 512;
 
+fn prune_hello_cooldowns(
+    recent_addr: &mut HashMap<SocketAddr, Instant>,
+    recent_peer: &mut HashMap<String, Instant>,
+    now: Instant,
+) {
+    recent_addr.retain(|_, ts| now.saturating_duration_since(*ts) < HELLO_REPLY_COOLDOWN);
+    recent_peer.retain(|_, ts| now.saturating_duration_since(*ts) < HELLO_REPLY_COOLDOWN);
+}
+
 pub(super) struct PeerSeqTracker {
-    entries: HashMap<String, (u64, i64)>,
+    entries: HashMap<(String, IpAddr), (u64, i64)>,
 }
 
 impl PeerSeqTracker {
@@ -34,44 +43,51 @@ impl PeerSeqTracker {
         }
     }
 
-    pub(super) fn check_and_record(&mut self, peer_id: &str, seq: u64, now_unix: i64) -> bool {
+    pub(super) fn check_and_record(
+        &mut self,
+        peer_id: &str,
+        peer_ip: IpAddr,
+        seq: u64,
+        now_unix: i64,
+    ) -> bool {
         if seq == 0 {
             return false;
         }
-        if let Some(&(last_seq, _)) = self.entries.get(peer_id)
+        let key = (peer_id.to_string(), normalize_ip(peer_ip));
+        if let Some(&(last_seq, _)) = self.entries.get(&key)
             && seq <= last_seq
         {
             return false;
         }
-        if !self.entries.contains_key(peer_id) && self.entries.len() >= MAX_PEER_SEQ_TRACKED {
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_PEER_SEQ_TRACKED {
             let mut removed_keys = Vec::new();
             for (k, &(_, ts)) in &self.entries {
                 if now_unix.saturating_sub(ts).abs() > PEER_SEQ_TTL_SECS {
                     removed_keys.push(k.clone());
                 }
             }
-            for mut k in removed_keys {
-                self.entries.remove(&k);
-                k.zeroize();
+            for (mut k_id, k_ip) in removed_keys {
+                self.entries.remove(&(k_id.clone(), k_ip));
+                k_id.zeroize();
             }
             if self.entries.len() >= MAX_PEER_SEQ_TRACKED
-                && let Some(mut oldest_key) = self
+                && let Some((mut oldest_id, oldest_ip)) = self
                     .entries
                     .iter()
                     .min_by_key(|(_, (_, ts))| *ts)
                     .map(|(k, _)| k.clone())
             {
-                self.entries.remove(&oldest_key);
-                oldest_key.zeroize();
+                self.entries.remove(&(oldest_id.clone(), oldest_ip));
+                oldest_id.zeroize();
             }
         }
-        self.entries.insert(peer_id.to_string(), (seq, now_unix));
+        self.entries.insert(key, (seq, now_unix));
         true
     }
 
     pub(super) fn clear(&mut self) {
-        for (mut key, _) in self.entries.drain() {
-            key.zeroize();
+        for ((mut key_id, _), _) in self.entries.drain() {
+            key_id.zeroize();
         }
     }
 }
@@ -151,9 +167,15 @@ impl Coordinator {
             } => {
                 let mut events = Vec::new();
                 if let Some(active) = &mut self.active {
+                    if let Some(existing) = active.peers.get(&peer_id)
+                        && existing.is_online
+                        && normalize_ip(existing.ip) != normalize_ip(peer_ip)
+                    {
+                        return;
+                    }
                     if !active
                         .udp_seq_tracker
-                        .check_and_record(&peer_id, seq, now_unix)
+                        .check_and_record(&peer_id, peer_ip, seq, now_unix)
                     {
                         return;
                     }
@@ -196,13 +218,24 @@ impl Coordinator {
                     self.emit(ev);
                 }
             }
-            UdpProcessOutcome::Bye { peer_id, seq, .. } => {
-                if let Some(active) = &mut self.active
-                    && !active
+            UdpProcessOutcome::Bye {
+                peer_ip,
+                peer_id,
+                seq,
+                ..
+            } => {
+                if let Some(active) = &mut self.active {
+                    if let Some(existing) = active.peers.get(&peer_id)
+                        && normalize_ip(existing.ip) != normalize_ip(peer_ip)
+                    {
+                        return;
+                    }
+                    if !active
                         .udp_seq_tracker
-                        .check_and_record(&peer_id, seq, now_unix)
-                {
-                    return;
+                        .check_and_record(&peer_id, peer_ip, seq, now_unix)
+                    {
+                        return;
+                    }
                 }
                 self.mark_peer_offline_and_emit(&peer_id);
             }
@@ -216,6 +249,13 @@ impl Coordinator {
     pub(super) fn sweep_timed_out_peers(&mut self) {
         let now_unix = current_unix_timestamp();
         let timeout = self.options.peer_timeout_secs;
+        if let Some(active) = &mut self.active {
+            prune_hello_cooldowns(
+                &mut active.recent_hello_sent,
+                &mut active.recent_peer_hello_sent,
+                Instant::now(),
+            );
+        }
         let expired_ids: Vec<String> = {
             let Some(active) = &self.active else {
                 return;
@@ -325,9 +365,15 @@ impl Coordinator {
             if sender_id == active.ephemeral_peer_id {
                 return;
             }
+            if let Some(existing) = active.peers.get(sender_id)
+                && existing.is_online
+                && normalize_ip(existing.ip) != normalize_ip(peer_ip)
+            {
+                return;
+            }
             if !active
                 .hello_seq_tracker
-                .check_and_record(sender_id, seq, now_unix)
+                .check_and_record(sender_id, peer_ip, seq, now_unix)
             {
                 return;
             }
@@ -396,17 +442,13 @@ impl Coordinator {
 
                     // 無限ピンポン防止: 直近5秒以内に送信済みでなければ Hello を1回返信
                     let now_inst = Instant::now();
-                    let sent_to_peer =
-                        active
-                            .recent_peer_hello_sent
-                            .get(sender_id)
-                            .is_some_and(|t| {
-                                now_inst.saturating_duration_since(*t) < HELLO_REPLY_COOLDOWN
-                            });
-                    let sent_to_addr =
-                        active.recent_hello_sent.get(&remote_addr).is_some_and(|t| {
-                            now_inst.saturating_duration_since(*t) < HELLO_REPLY_COOLDOWN
-                        });
+                    prune_hello_cooldowns(
+                        &mut active.recent_hello_sent,
+                        &mut active.recent_peer_hello_sent,
+                        now_inst,
+                    );
+                    let sent_to_peer = active.recent_peer_hello_sent.contains_key(sender_id);
+                    let sent_to_addr = active.recent_hello_sent.contains_key(&remote_addr);
                     if !sent_to_peer
                         && !sent_to_addr
                         && let Ok(msg_key) = active.keys.with_msg_key(|k| Zeroizing::new(*k))
@@ -578,5 +620,30 @@ impl Coordinator {
             udp_port,
         });
         self.send_single_beacon_async();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use super::PeerSeqTracker;
+
+    #[test]
+    fn peer_seq_tracker_isolates_by_normalized_ip() {
+        let mut tracker = PeerSeqTracker::new();
+        let legit_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let spoof_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99));
+
+        assert!(tracker.check_and_record("peer-1", legit_ip, 5, 1_700_000_000));
+        // 別IPから同peer_idで u64::MAX を送っても正規IP側の追跡を阻害しない
+        assert!(tracker.check_and_record("peer-1", spoof_ip, u64::MAX, 1_700_000_001));
+        assert!(tracker.check_and_record("peer-1", legit_ip, 6, 1_700_000_002));
+        // 正規IP側でのリプレイ (seq=6) は引き続き拒否される
+        assert!(!tracker.check_and_record("peer-1", legit_ip, 6, 1_700_000_003));
+        // IPv4-mapped IPv6 も同一IPとして正規化される
+        let mapped_legit: IpAddr = "::ffff:192.168.1.10".parse().unwrap();
+        assert!(!tracker.check_and_record("peer-1", mapped_legit, 6, 1_700_000_004));
+        assert!(tracker.check_and_record("peer-1", mapped_legit, 7, 1_700_000_005));
     }
 }

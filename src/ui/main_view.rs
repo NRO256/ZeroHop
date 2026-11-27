@@ -1291,6 +1291,7 @@ pub(crate) fn show_chat_list_context_menu(hwnd_parent: HWND, lparam: LPARAM) {
                     !m.is_deleted && !matches!(m.delivery, DeliveryState::Received),
                 )
             })?;
+        state.modal_open = true;
         Some((
             row,
             msg_id,
@@ -1351,6 +1352,10 @@ pub(crate) fn show_chat_list_context_menu(hwnd_parent: HWND, lparam: LPARAM) {
     let cmd = unsafe {
         let hmenu = CreatePopupMenu();
         if hmenu.is_null() {
+            with_state_mut(|state| {
+                state.modal_open = false;
+            });
+            process_pending_file_offers(hwnd_parent);
             return;
         }
         let w_detail = to_wide("メッセージの詳細を表示(&V)");
@@ -1405,6 +1410,9 @@ pub(crate) fn show_chat_list_context_menu(hwnd_parent: HWND, lparam: LPARAM) {
         DestroyMenu(hmenu);
         selected
     };
+    with_state_mut(|state| {
+        state.modal_open = false;
+    });
 
     match cmd {
         CMD_SHOW_DETAIL => open_selected_message_detail(hwnd_parent),
@@ -1482,6 +1490,7 @@ pub(crate) fn show_chat_list_context_menu(hwnd_parent: HWND, lparam: LPARAM) {
         }
         _ => {}
     }
+    process_pending_file_offers(hwnd_parent);
 }
 
 fn insert_mention_into_input(hwnd_input: HWND, display_name: &str) {
@@ -1510,6 +1519,7 @@ pub(crate) fn show_mention_picker_menu(hwnd_parent: HWND) {
             set_notice_text(handles, state, "現在オンラインの相手がいません。");
             return None;
         }
+        state.modal_open = true;
         Some((online, handles.main_input_edit))
     })
     .flatten();
@@ -1526,6 +1536,10 @@ pub(crate) fn show_mention_picker_menu(hwnd_parent: HWND) {
     let selected_idx = unsafe {
         let hmenu = CreatePopupMenu();
         if hmenu.is_null() {
+            with_state_mut(|state| {
+                state.modal_open = false;
+            });
+            process_pending_file_offers(hwnd_parent);
             return;
         }
         for (i, name) in online.iter().enumerate() {
@@ -1544,6 +1558,9 @@ pub(crate) fn show_mention_picker_menu(hwnd_parent: HWND) {
         DestroyMenu(hmenu);
         cmd
     };
+    with_state_mut(|state| {
+        state.modal_open = false;
+    });
 
     if selected_idx > 0
         && let Some(name) = online.get((selected_idx as usize) - 1)
@@ -1551,10 +1568,11 @@ pub(crate) fn show_mention_picker_menu(hwnd_parent: HWND) {
         insert_mention_into_input(hwnd_input, name);
         focus_control(hwnd_input);
     }
+    process_pending_file_offers(hwnd_parent);
 }
 
 pub(crate) fn show_peer_list_context_menu(hwnd_parent: HWND, lparam: LPARAM) {
-    let ctx = with_ui_and_state(|handles, state| {
+    let ctx = with_ui_and_state_mut(|handles, state| {
         if state.modal_open || state.app_state != AppStateKind::LoggedIn {
             return None;
         }
@@ -1562,12 +1580,9 @@ pub(crate) fn show_peer_list_context_menu(hwnd_parent: HWND, lparam: LPARAM) {
         if sel <= 0 {
             return None;
         }
-        let peer = state.peers.get((sel as usize) - 1)?;
-        Some((
-            peer.display_name.clone(),
-            handles.main_peer_list,
-            handles.main_input_edit,
-        ))
+        let peer_name = state.peers.get((sel as usize) - 1)?.display_name.clone();
+        state.modal_open = true;
+        Some((peer_name, handles.main_peer_list, handles.main_input_edit))
     })
     .flatten();
 
@@ -1589,6 +1604,10 @@ pub(crate) fn show_peer_list_context_menu(hwnd_parent: HWND, lparam: LPARAM) {
     let cmd = unsafe {
         let hmenu = CreatePopupMenu();
         if hmenu.is_null() {
+            with_state_mut(|state| {
+                state.modal_open = false;
+            });
+            process_pending_file_offers(hwnd_parent);
             return;
         }
         let w_mention = to_wide(&format!("@{display_name} でメンション(&M)"));
@@ -1605,11 +1624,15 @@ pub(crate) fn show_peer_list_context_menu(hwnd_parent: HWND, lparam: LPARAM) {
         DestroyMenu(hmenu);
         selected
     };
+    with_state_mut(|state| {
+        state.modal_open = false;
+    });
 
     if cmd == 1 {
         insert_mention_into_input(hwnd_input, &display_name);
         focus_control(hwnd_input);
     }
+    process_pending_file_offers(hwnd_parent);
 }
 
 #[cfg(test)]

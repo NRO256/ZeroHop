@@ -9,14 +9,27 @@ use zerohop::domain::model::ThreadKey;
 
 use super::dialogs::{confirm_file_offer_dialog, pick_open_file_dialog, pick_save_file_dialog};
 use super::main_view::set_notice_text;
-use super::state_helpers::{UiHandles, UiState, with_state, with_state_mut, with_ui_and_state_mut};
+use super::state_helpers::{
+    ActiveUiTransfer, UiHandles, UiState, with_state, with_state_mut, with_ui_and_state_mut,
+};
 use super::to_wide;
+
+const MAX_UI_ACTIVE_TRANSFERS: usize = 4;
+
+fn select_target_transfer(state: &UiState) -> Option<&ActiveUiTransfer> {
+    if let ThreadKey::Peer(pid) = &state.active_thread
+        && let Some(found) = state.active_transfers.iter().rfind(|t| &t.peer_id == pid)
+    {
+        return Some(found);
+    }
+    state.active_transfers.last()
+}
 
 pub(crate) fn sync_file_transfer_button(handles: &UiHandles, state: &UiState) {
     if handles.main_file_btn.is_null() {
         return;
     }
-    let (label, enabled) = if state.active_transfer.is_some() {
+    let (label, enabled) = if select_target_transfer(state).is_some() {
         ("転送中止(&F)", state.app_state == AppStateKind::LoggedIn)
     } else {
         let can_send = state.app_state == AppStateKind::LoggedIn
@@ -36,7 +49,7 @@ pub(crate) fn sync_file_transfer_button(handles: &UiHandles, state: &UiState) {
 }
 
 pub(crate) fn handle_file_button_clicked(hwnd: HWND) {
-    let is_transferring = with_state(|s| s.active_transfer.is_some()).unwrap_or(false);
+    let is_transferring = with_state(|s| !s.active_transfers.is_empty()).unwrap_or(false);
     if is_transferring {
         cancel_active_file_transfer();
     } else {
@@ -49,11 +62,11 @@ pub(crate) fn start_send_file_flow(hwnd: HWND) {
         if state.app_state != AppStateKind::LoggedIn || state.modal_open {
             return None;
         }
-        if state.active_transfer.is_some() {
+        if state.active_transfers.len() >= MAX_UI_ACTIVE_TRANSFERS {
             set_notice_text(
                 handles,
                 state,
-                "現在別のファイル転送が進行中です。完了または中止後に実行してください。",
+                "進行中のファイル転送が上限に達しています。完了または中止後に実行してください。",
             );
             return None;
         }
@@ -107,12 +120,16 @@ pub(crate) fn cancel_active_file_transfer() {
         if state.app_state != AppStateKind::LoggedIn {
             return;
         }
-        if let Some(tr) = &state.active_transfer {
-            let tid = tr.transfer_id.clone();
-            let _ = state
-                .cmd_tx
-                .try_send(UiCommand::CancelFileTransfer { transfer_id: tid });
-            set_notice_text(handles, state, "ファイル転送の中止を要求しました。");
+        if let Some(tr) = select_target_transfer(state).cloned() {
+            let verb = if tr.is_sending { "送信" } else { "受信" };
+            let _ = state.cmd_tx.try_send(UiCommand::CancelFileTransfer {
+                transfer_id: tr.transfer_id,
+            });
+            set_notice_text(
+                handles,
+                state,
+                &format!("ファイル{verb}の中止を要求しました: {}", tr.filename),
+            );
         } else {
             set_notice_text(handles, state, "現在進行中のファイル転送はありません。");
         }

@@ -37,7 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
     WS_VISIBLE, WS_VSCROLL,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::theme::{ThemeResources, apply_window_dwm_attributes, center_rect_on_parent, scale_dpi};
 use super::{APP_NAME, APP_VERSION, format_bytes_human, normalize_crlf, to_wide};
@@ -559,9 +559,12 @@ pub(crate) fn confirm_delete_message(parent: HWND, dpi: u32) -> bool {
 }
 
 // 2. 情報表示用モーダル共通（通信情報・ショートカット一覧・バージョン情報）
+#[derive(Zeroize, ZeroizeOnDrop)]
 struct ReadOnlyInfoHandler {
     text: String,
+    #[zeroize(skip)]
     hwnd_status: HWND,
+    #[zeroize(skip)]
     allow_copy: bool,
 }
 
@@ -603,7 +606,7 @@ fn show_readonly_info_modal(
     dpi: u32,
 ) {
     let text_owned = text.to_string();
-    let text_crlf = normalize_crlf(text);
+    let text_crlf = Zeroizing::new(normalize_crlf(text));
     let _ = run_modal_dialog(
         parent,
         title,
@@ -701,6 +704,7 @@ pub(crate) fn show_shortcuts_dialog(parent: HWND, dpi: u32) {
   F6 / Shift+F6        : 接続先リスト / 会話一覧 / メッセージ入力欄を巡回移動\n\
   Ctrl + F             : セッション内メッセージ検索\n\
   Ctrl + S             : 現在の会話ログをテキストファイル (.txt) へ保存\n\
+  Ctrl + Shift + F     : 選択中の相手へファイルを送信\n\
   Ctrl + Shift + M     : オンライン相手を選択して @表示名 メンションを挿入\n\
   Ctrl + L             : ワンキー画面ロック（会話・ピア一覧を即時遮蔽）\n\
   Ctrl + M             : 手動ピア追加（IP・ポート指定接続）\n\

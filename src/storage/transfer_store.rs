@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -12,7 +12,7 @@ use crate::crypto::aead::{
 };
 use crate::domain::model::MAX_FILE_TRANSFER_BYTES;
 use crate::domain::protocol::MAX_FILE_CHUNK_RAW_BYTES;
-use crate::domain::validation::validate_identifier;
+use crate::domain::validation::validate_transfer_id;
 use crate::storage::cache_wipe::{clear_readonly_if_needed, overwrite_zero_best_effort};
 use crate::storage::paths::AppPaths;
 
@@ -104,12 +104,25 @@ pub struct EncryptedTransferTempFile {
 
 impl EncryptedTransferTempFile {
     pub fn create(paths: &AppPaths, transfer_id: &str) -> Result<Self, TransferStoreError> {
-        validate_identifier(transfer_id).map_err(|_| TransferStoreError::InvalidTransferId)?;
+        validate_transfer_id(transfer_id).map_err(|_| TransferStoreError::InvalidTransferId)?;
+        let file_name = format!("{transfer_id}.enc");
+        let rel_path = Path::new(&file_name);
+        let mut components = rel_path.components();
+        if !matches!(
+            (components.next(), components.next()),
+            (Some(Component::Normal(_)), None)
+        ) {
+            return Err(TransferStoreError::InvalidTransferId);
+        }
+
         let cache_dir = paths.cache_dir();
         let transfers_dir = paths.transfers_dir();
+        let path = transfers_dir.join(rel_path);
+        if path.parent() != Some(transfers_dir.as_path()) {
+            return Err(TransferStoreError::InvalidTransferId);
+        }
         std::fs::create_dir_all(&transfers_dir)?;
 
-        let path = transfers_dir.join(format!("{transfer_id}.enc"));
         let file = OpenOptions::new()
             .create_new(true)
             .read(true)
@@ -191,6 +204,37 @@ impl EncryptedTransferTempFile {
         result
     }
 
+    fn create_temp_output_file(
+        dest_path: &Path,
+        transfer_id: &str,
+    ) -> Result<(PathBuf, File), TransferStoreError> {
+        let parent = dest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        for attempt in 0..16u32 {
+            let tmp_name = if attempt == 0 {
+                format!(".zhop_recv_{transfer_id}.tmp")
+            } else {
+                format!(".zhop_recv_{transfer_id}_{attempt}.tmp")
+            };
+            let candidate = parent.join(tmp_name);
+            match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&candidate)
+            {
+                Ok(file) => return Ok((candidate, file)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(TransferStoreError::Io(err)),
+            }
+        }
+        Err(TransferStoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "保存用一時ファイルを作成できませんでした",
+        )))
+    }
+
     fn finalize_inner(
         &mut self,
         temp_disk_key: &[u8; 32],
@@ -208,11 +252,7 @@ impl EncryptedTransferTempFile {
         file.flush()?;
         file.seek(SeekFrom::Start(0))?;
 
-        let out_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(dest_path)?;
+        let (tmp_out_path, out_file) = Self::create_temp_output_file(dest_path, &self.transfer_id)?;
         let mut writer = BufWriter::with_capacity(IO_BUF_BYTES, out_file);
         let mut hasher = Sha256::new();
         let mut written_bytes: u64 = 0;
@@ -230,7 +270,7 @@ impl EncryptedTransferTempFile {
                 let mut nonce = [0u8; AEAD_NONCE_LEN];
                 file.read_exact(&mut nonce)?;
 
-                let mut ciphertext = vec![0u8; ct_len];
+                let mut ciphertext = Zeroizing::new(vec![0u8; ct_len]);
                 file.read_exact(&mut ciphertext)?;
 
                 let aad = chunk_aad(&self.transfer_id, chunk_idx);
@@ -249,12 +289,12 @@ impl EncryptedTransferTempFile {
         self.file = Some(file);
 
         if let Err(err) = decrypt_res {
-            let _ = std::fs::remove_file(dest_path);
+            let _ = std::fs::remove_file(&tmp_out_path);
             return Err(err);
         }
 
         if written_bytes != expected_size {
-            let _ = std::fs::remove_file(dest_path);
+            let _ = std::fs::remove_file(&tmp_out_path);
             return Err(TransferStoreError::ChecksumMismatch);
         }
 
@@ -263,8 +303,13 @@ impl EncryptedTransferTempFile {
         let matched = actual_hex.len() == expected_lower.len()
             && bool::from(actual_hex.as_bytes().ct_eq(expected_lower.as_bytes()));
         if !matched {
-            let _ = std::fs::remove_file(dest_path);
+            let _ = std::fs::remove_file(&tmp_out_path);
             return Err(TransferStoreError::ChecksumMismatch);
+        }
+
+        if let Err(err) = std::fs::rename(&tmp_out_path, dest_path) {
+            let _ = std::fs::remove_file(&tmp_out_path);
+            return Err(TransferStoreError::Io(err));
         }
 
         Ok(())
@@ -396,6 +441,55 @@ mod tests {
         );
         assert!(!paths.cache_dir().exists());
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn create_rejects_path_traversal_transfer_ids() {
+        let base = temp_dir("traversal");
+        let paths = AppPaths::from_base_dir(base.clone());
+        for bad_id in [
+            "../../evil",
+            r"..\evil",
+            "sub/evil",
+            "id.with.dot",
+            "a:b",
+            "",
+        ] {
+            let res = EncryptedTransferTempFile::create(&paths, bad_id);
+            assert!(
+                matches!(res, Err(TransferStoreError::InvalidTransferId)),
+                "unexpected result for {bad_id:?}"
+            );
+        }
+        assert!(!base.join("evil.enc").exists());
+        assert!(!paths.cache_dir().exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checksum_mismatch_preserves_existing_dest_file() {
+        let base = temp_dir("preserve_dest");
+        let paths = AppPaths::from_base_dir(base.clone());
+        let dest = base.join("existing.bin");
+        let original = b"ORIGINAL_PROTECTED_CONTENT";
+        std::fs::write(&dest, original).unwrap();
+
+        let key = [0x33u8; 32];
+        let mut temp = EncryptedTransferTempFile::create(&paths, "tr-preserve").unwrap();
+        temp.append_encrypted_chunk(&key, 0, b"new payload")
+            .unwrap();
+
+        let err = temp
+            .finalize_and_verify(&key, &dest, 11, &"f".repeat(64))
+            .unwrap_err();
+        assert!(matches!(err, TransferStoreError::ChecksumMismatch));
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            original,
+            "検証失敗時に既存の保存先ファイルが破壊されてはいけません"
+        );
+        assert!(!base.join(".zhop_recv_tr-preserve.tmp").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

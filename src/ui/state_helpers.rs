@@ -145,6 +145,9 @@ impl UiHandles {
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveUiTransfer {
     pub transfer_id: String,
+    pub peer_id: String,
+    pub filename: String,
+    pub is_sending: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -187,10 +190,11 @@ pub(crate) struct UiState {
     pub last_search_query: Zeroizing<String>,
     pub auto_away_triggered: bool,
     pub tray_icon_added: bool,
-    pub active_transfer: Option<ActiveUiTransfer>,
+    pub active_transfers: Vec<ActiveUiTransfer>,
     pub pending_file_offers: VecDeque<PendingUiFileOffer>,
     pub locked_at: Option<Instant>,
     pub auto_logout_sent: bool,
+    pub logout_initiated_while_locked: bool,
     pub pending_delivery_sync: bool,
     pub delivery_debounce_timer_active: bool,
     pub pending_reply: Option<ReplyReference>,
@@ -222,10 +226,16 @@ impl UiState {
         }
         self.last_search_query.zeroize();
         self.auto_away_triggered = false;
-        self.active_transfer = None;
+        for tr in &mut self.active_transfers {
+            tr.transfer_id.zeroize();
+            tr.peer_id.zeroize();
+            tr.filename.zeroize();
+        }
+        self.active_transfers.clear();
         self.pending_file_offers.clear();
         self.locked_at = None;
         self.auto_logout_sent = false;
+        self.logout_initiated_while_locked = false;
         self.pending_delivery_sync = false;
         self.delivery_debounce_timer_active = false;
         self.pending_reply = None;

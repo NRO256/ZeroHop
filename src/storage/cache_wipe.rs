@@ -5,8 +5,8 @@ use std::path::Path;
 use crate::storage::StorageError;
 use crate::storage::paths::AppPaths;
 
-const MAX_ZERO_WIPE_BYTES: u64 = 64 * 1024 * 1024;
-const ZERO_BUF_SIZE: usize = 4096;
+const MAX_ZERO_WIPE_BYTES: u64 = 256 * 1024 * 1024;
+const ZERO_BUF_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheWipeReport {
@@ -30,14 +30,19 @@ pub(crate) fn clear_readonly_if_needed(path: &Path, is_dir: bool) {
 }
 
 pub(crate) fn overwrite_zero_best_effort(path: &Path, file_len: u64) {
-    if file_len == 0 || file_len > MAX_ZERO_WIPE_BYTES {
+    overwrite_zero_with_limit(path, file_len, MAX_ZERO_WIPE_BYTES);
+}
+
+fn overwrite_zero_with_limit(path: &Path, file_len: u64, max_bytes: u64) {
+    let target_len = file_len.min(max_bytes);
+    if target_len == 0 {
         return;
     }
     let Ok(mut file) = OpenOptions::new().write(true).open(path) else {
         return;
     };
     let zeros = [0u8; ZERO_BUF_SIZE];
-    let mut remaining = file_len;
+    let mut remaining = target_len;
     while remaining > 0 {
         let chunk_len = remaining.min(ZERO_BUF_SIZE as u64) as usize;
         if file.write_all(&zeros[..chunk_len]).is_err() {
@@ -177,6 +182,18 @@ mod tests {
         assert_eq!(report.removed_files, 2);
         assert_eq!(report.removed_dirs, 2);
         assert!(!paths.cache_dir().exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn overwrite_zero_does_not_skip_when_exceeding_limit() {
+        let base = temp_base("limit");
+        let file_path = base.join("large_secret.bin");
+        std::fs::write(&file_path, b"SECRET_HEADER_AND_TAIL").unwrap();
+        let len = std::fs::metadata(&file_path).unwrap().len();
+        overwrite_zero_with_limit(&file_path, len, 6);
+        let after = std::fs::read(&file_path).unwrap();
+        assert_eq!(&after[..6], &[0u8; 6]);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

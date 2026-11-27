@@ -109,9 +109,10 @@ pub(crate) fn should_auto_logout_on_lock(
     locked_at: Option<Instant>,
     timeout_minutes: u16,
     auto_logout_sent: bool,
+    modal_open: bool,
     now: Instant,
 ) -> bool {
-    if app_state != AppStateKind::Locked || auto_logout_sent || timeout_minutes == 0 {
+    if app_state != AppStateKind::Locked || auto_logout_sent || modal_open || timeout_minutes == 0 {
         return false;
     }
     let Some(since) = locked_at else {
@@ -119,6 +120,26 @@ pub(crate) fn should_auto_logout_on_lock(
     };
     let threshold = Duration::from_secs(u64::from(timeout_minutes).saturating_mul(60));
     now.saturating_duration_since(since) >= threshold
+}
+
+fn try_auto_logout_if_due(state: &mut UiState, now: Instant) {
+    if should_auto_logout_on_lock(
+        state.app_state,
+        state.locked_at,
+        state.config.auto_logout_on_lock_minutes,
+        state.auto_logout_sent,
+        state.modal_open,
+        now,
+    ) {
+        state.auto_logout_sent = true;
+        state.logout_initiated_while_locked = true;
+        if state.cmd_tx.try_send(UiCommand::Logout).is_ok() {
+            state.app_state = AppStateKind::LoggingOut;
+        } else {
+            state.auto_logout_sent = false;
+            state.logout_initiated_while_locked = false;
+        }
+    }
 }
 
 // メニューコマンド ID (Phase 1〜2)
@@ -320,7 +341,9 @@ fn run_guarded_modal<Snap, Res, Post>(
     let res = show(snap);
     let post = with_ui_and_state_mut(|handles, state| {
         state.modal_open = false;
-        finish(handles, state, res)
+        let out = finish(handles, state, res);
+        try_auto_logout_if_due(state, Instant::now());
+        out
     });
     if let Some(p) = post {
         after(p);
@@ -459,10 +482,13 @@ fn handle_logout_request(hwnd: HWND) {
                 AppStateKind::LoggedIn | AppStateKind::Locked
             )
         {
+            try_auto_logout_if_due(state, Instant::now());
             return None;
         }
+        let was_locked = state.app_state == AppStateKind::Locked;
         match state.cmd_tx.try_send(UiCommand::Logout) {
             Ok(()) => {
+                state.logout_initiated_while_locked = was_locked;
                 state.app_state = AppStateKind::LoggingOut;
                 Some((extract_clear_main_args(handles, state), None))
             }
@@ -546,10 +572,13 @@ fn handle_exit_request(hwnd: HWND) {
                         AppStateKind::LoggedIn | AppStateKind::Locked
                     )
                 {
+                    try_auto_logout_if_due(state, Instant::now());
                     return None;
                 }
+                let was_locked = state.app_state == AppStateKind::Locked;
                 match state.cmd_tx.try_send(UiCommand::Shutdown) {
                     Ok(()) => {
+                        state.logout_initiated_while_locked = was_locked;
                         state.app_state = AppStateKind::LoggingOut;
                         Some((extract_clear_main_args(handles, state), false))
                     }
@@ -748,10 +777,11 @@ unsafe extern "system" fn main_wnd_proc(
                     last_search_query: Zeroizing::new(String::new()),
                     auto_away_triggered: false,
                     tray_icon_added: false,
-                    active_transfer: None,
+                    active_transfers: Vec::new(),
                     pending_file_offers: VecDeque::new(),
                     locked_at: None,
                     auto_logout_sent: false,
+                    logout_initiated_while_locked: false,
                     pending_delivery_sync: false,
                     delivery_debounce_timer_active: false,
                     pending_reply: None,
@@ -796,16 +826,7 @@ unsafe extern "system" fn main_wnd_proc(
                     let now = Instant::now();
                     with_ui_and_state_mut(|handles, state| {
                         if state.app_state == AppStateKind::Locked {
-                            if should_auto_logout_on_lock(
-                                state.app_state,
-                                state.locked_at,
-                                state.config.auto_logout_on_lock_minutes,
-                                state.auto_logout_sent,
-                                now,
-                            ) {
-                                state.auto_logout_sent = true;
-                                let _ = state.cmd_tx.try_send(UiCommand::Logout);
-                            }
+                            try_auto_logout_if_due(state, now);
                             return;
                         }
                         if state.app_state != AppStateKind::LoggedIn {
@@ -1362,6 +1383,7 @@ mod tests {
             Some(base),
             30,
             false,
+            false,
             base + Duration::from_secs(3600),
         ));
         assert!(!should_auto_logout_on_lock(
@@ -1369,12 +1391,14 @@ mod tests {
             Some(base),
             0,
             false,
+            false,
             base + Duration::from_secs(3600),
         ));
         assert!(!should_auto_logout_on_lock(
             AppStateKind::Locked,
             Some(base),
             30,
+            false,
             false,
             base + Duration::from_secs(29 * 60 + 59),
         ));
@@ -1383,6 +1407,15 @@ mod tests {
             Some(base),
             30,
             false,
+            false,
+            base + Duration::from_secs(30 * 60),
+        ));
+        assert!(!should_auto_logout_on_lock(
+            AppStateKind::Locked,
+            Some(base),
+            30,
+            false,
+            true,
             base + Duration::from_secs(30 * 60),
         ));
         assert!(!should_auto_logout_on_lock(
@@ -1390,6 +1423,7 @@ mod tests {
             Some(base),
             30,
             true,
+            false,
             base + Duration::from_secs(30 * 60),
         ));
     }

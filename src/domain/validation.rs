@@ -147,11 +147,18 @@ pub fn validate_chat_body(raw: &str) -> Result<String, ValidationError> {
 pub fn validate_identifier(raw: &str) -> Result<(), ValidationError> {
     if raw.is_empty()
         || raw.len() > MAX_IDENTIFIER_BYTES
-        || !raw.bytes().all(|b| b.is_ascii_graphic())
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
         return Err(ValidationError::InvalidIdentifier);
     }
     Ok(())
+}
+
+/// ファイル転送 ID の厳格検証（パス区切り文字や `.` `:` 等を排除し英数字・`-`・`_` のみ許可）。
+pub fn validate_transfer_id(raw: &str) -> Result<(), ValidationError> {
+    validate_identifier(raw)
 }
 
 pub fn validate_received_chat_body(body: &str) -> Result<String, ValidationError> {
@@ -522,6 +529,27 @@ mod tests {
         );
         assert_eq!(
             validate_identifier("id\x1b[31m"),
+            Err(ValidationError::InvalidIdentifier)
+        );
+        assert_eq!(
+            validate_identifier("../../evil"),
+            Err(ValidationError::InvalidIdentifier)
+        );
+        assert_eq!(
+            validate_identifier(r"..\evil"),
+            Err(ValidationError::InvalidIdentifier)
+        );
+        assert_eq!(
+            validate_identifier("id.with.dot"),
+            Err(ValidationError::InvalidIdentifier)
+        );
+        assert_eq!(
+            validate_identifier("a:b"),
+            Err(ValidationError::InvalidIdentifier)
+        );
+        assert!(validate_transfer_id("tr-1_ABC").is_ok());
+        assert_eq!(
+            validate_transfer_id("../evil"),
             Err(ValidationError::InvalidIdentifier)
         );
 

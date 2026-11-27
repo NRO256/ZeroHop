@@ -15,14 +15,17 @@ use crate::domain::model::{DeliveryState, InMemoryChatMessage, ThreadKey};
 use crate::domain::protocol::TcpPayload;
 use crate::domain::validation::{
     sanitize_filename, validate_file_size, validate_identifier, validate_sha256_hex,
+    validate_transfer_id,
 };
 use crate::network::current_unix_timestamp;
 use crate::network::tcp_transport::{
     InboundTcpFileChunk, send_file_chunks_stream, send_tcp_control_frame,
 };
+use crate::network::udp_discovery::normalize_ip;
 use crate::storage::transfer_store::{EncryptedTransferTempFile, compute_file_sha256_streaming};
 
 const MAX_PENDING_FILE_OFFERS: usize = 16;
+const MAX_CONCURRENT_FILE_TRANSFERS: usize = 4;
 
 pub(super) struct OutboundTransferState {
     pub peer_id: String,
@@ -30,6 +33,7 @@ pub(super) struct OutboundTransferState {
     pub filename: String,
     pub file_path: PathBuf,
     pub file_size: u64,
+    pub preparing: bool,
     pub accepted: bool,
     pub cancel_token: CancellationToken,
 }
@@ -49,7 +53,7 @@ pub(super) struct ActiveInboundTransfer {
     pub expected_size: u64,
     pub expected_sha256_hex: String,
     pub save_path: PathBuf,
-    pub temp_file: EncryptedTransferTempFile,
+    pub temp_file: Option<EncryptedTransferTempFile>,
     pub last_reported_bytes: u64,
 }
 
@@ -140,17 +144,15 @@ impl Coordinator {
             }
         };
 
-        let (file_size, sha256_hex) = match compute_file_sha256_streaming(&file_path) {
-            Ok(res) => res,
-            Err(err) => {
-                self.emit(AppEvent::ErrorNotice(err.to_string()));
-                return;
-            }
-        };
-
         let Some(active) = &mut self.active else {
             return;
         };
+        if active.outbound_transfers.len() >= MAX_CONCURRENT_FILE_TRANSFERS {
+            self.emit(AppEvent::ErrorNotice(
+                "同時に送信できるファイル転送数の上限に達しています".to_string(),
+            ));
+            return;
+        }
         let Some(peer) = active.peers.get(&peer_id).filter(|p| p.is_online) else {
             self.emit(AppEvent::ErrorNotice(
                 "相手がオフラインまたは見つからないためファイルを送信できません".to_string(),
@@ -158,44 +160,99 @@ impl Coordinator {
             return;
         };
         let peer_addr = SocketAddr::new(peer.ip, peer.tcp_port);
-        let Ok(msg_key) = active.keys.with_msg_key(|k| Zeroizing::new(*k)) else {
-            return;
-        };
 
         let transfer_id = Uuid::new_v4().to_string();
         let cancel_token = active.cancel.child_token();
         active.outbound_transfers.insert(
             transfer_id.clone(),
             OutboundTransferState {
-                peer_id: peer_id.clone(),
+                peer_id,
                 peer_addr,
-                filename: sanitized_name.clone(),
-                file_path,
-                file_size,
+                filename: sanitized_name,
+                file_path: file_path.clone(),
+                file_size: 0,
+                preparing: true,
                 accepted: false,
-                cancel_token,
+                cancel_token: cancel_token.clone(),
             },
         );
 
-        let payload = TcpPayload::FileOffer {
-            transfer_id: transfer_id.clone(),
-            sender_id: active.ephemeral_peer_id.clone(),
-            filename: sanitized_name,
-            file_size,
-            sha256_hex,
-            timestamp: current_unix_timestamp(),
-        };
         let tx = internal_tx.clone();
         active.outbound_tasks.spawn(async move {
-            let res = send_tcp_control_frame(peer_addr, &msg_key, &payload)
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx
-                .send(InternalMsg::FileOfferSendFinished {
+            let hash_res = tokio::task::spawn_blocking(move || {
+                compute_file_sha256_streaming(&file_path).map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("ファイル読込タスクエラー: {e}")));
+
+            tokio::select! {
+                _ = cancel_token.cancelled() => {},
+                _ = tx.send(InternalMsg::FileOfferPrepared {
                     transfer_id,
-                    result: res,
-                })
-                .await;
+                    result: hash_res,
+                }) => {},
+            }
+        });
+    }
+
+    pub(super) fn handle_file_offer_prepared(
+        &mut self,
+        transfer_id: &str,
+        result: Result<(u64, String), String>,
+        internal_tx: &mpsc::Sender<InternalMsg>,
+    ) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let (peer_addr, payload, cancel_token, msg_key) = {
+            let Some(tr) = active.outbound_transfers.get_mut(transfer_id) else {
+                return;
+            };
+            if tr.cancel_token.is_cancelled() {
+                active.outbound_transfers.remove(transfer_id);
+                return;
+            }
+            let (file_size, sha256_hex) = match result {
+                Ok(pair) => pair,
+                Err(err_msg) => {
+                    active.outbound_transfers.remove(transfer_id);
+                    self.emit(AppEvent::ErrorNotice(err_msg));
+                    return;
+                }
+            };
+            tr.file_size = file_size;
+            tr.preparing = false;
+
+            let Ok(msg_key) = active.keys.with_msg_key(|k| Zeroizing::new(*k)) else {
+                active.outbound_transfers.remove(transfer_id);
+                return;
+            };
+            let payload = TcpPayload::FileOffer {
+                transfer_id: transfer_id.to_string(),
+                sender_id: active.ephemeral_peer_id.clone(),
+                filename: tr.filename.clone(),
+                file_size,
+                sha256_hex,
+                timestamp: current_unix_timestamp(),
+            };
+            (tr.peer_addr, payload, tr.cancel_token.clone(), msg_key)
+        };
+
+        let tx = internal_tx.clone();
+        let tid = transfer_id.to_string();
+        active.outbound_tasks.spawn(async move {
+            tokio::select! {
+                _ = cancel_token.cancelled() => {},
+                res = send_tcp_control_frame(peer_addr, &msg_key, &payload) => {
+                    let mapped = res.map_err(|e| e.to_string());
+                    let _ = tx
+                        .send(InternalMsg::FileOfferSendFinished {
+                            transfer_id: tid,
+                            result: mapped,
+                        })
+                        .await;
+                }
+            }
         });
     }
 
@@ -209,31 +266,45 @@ impl Coordinator {
             return;
         };
         let Some(offer) = active.pending_inbound_offers.remove(&transfer_id) else {
+            if accept {
+                self.emit(AppEvent::FileTransferFinished {
+                    transfer_id,
+                    peer_id: String::new(),
+                    filename: String::new(),
+                    is_sending: false,
+                    ok: false,
+                    message: "送信側によりすでに取り消されているため受信できません".to_string(),
+                });
+            }
             return;
         };
 
         let mut accepted = false;
         let mut create_err: Option<String> = None;
         if accept && let Some(dest_path) = save_path {
-            match EncryptedTransferTempFile::create(&self.options.paths, &transfer_id) {
-                Ok(temp_file) => {
-                    active.active_inbound_transfers.insert(
-                        transfer_id.clone(),
-                        ActiveInboundTransfer {
-                            peer_id: offer.peer_id.clone(),
-                            peer_addr: offer.peer_addr,
-                            filename: offer.filename.clone(),
-                            expected_size: offer.file_size,
-                            expected_sha256_hex: offer.sha256_hex.clone(),
-                            save_path: dest_path,
-                            temp_file,
-                            last_reported_bytes: 0,
-                        },
-                    );
-                    accepted = true;
-                }
-                Err(err) => {
-                    create_err = Some(format!("暗号化一時ファイルの作成に失敗しました: {err}"));
+            if active.active_inbound_transfers.len() >= MAX_CONCURRENT_FILE_TRANSFERS {
+                create_err = Some("同時に受信できるファイル転送数の上限に達しています".to_string());
+            } else {
+                match EncryptedTransferTempFile::create(&self.options.paths, &transfer_id) {
+                    Ok(temp_file) => {
+                        active.active_inbound_transfers.insert(
+                            transfer_id.clone(),
+                            ActiveInboundTransfer {
+                                peer_id: offer.peer_id.clone(),
+                                peer_addr: offer.peer_addr,
+                                filename: offer.filename.clone(),
+                                expected_size: offer.file_size,
+                                expected_sha256_hex: offer.sha256_hex.clone(),
+                                save_path: dest_path,
+                                temp_file: Some(temp_file),
+                                last_reported_bytes: 0,
+                            },
+                        );
+                        accepted = true;
+                    }
+                    Err(err) => {
+                        create_err = Some(format!("暗号化一時ファイルの作成に失敗しました: {err}"));
+                    }
                 }
             }
         }
@@ -270,7 +341,9 @@ impl Coordinator {
         };
         if let Some(tr) = active.outbound_transfers.remove(transfer_id) {
             tr.cancel_token.cancel();
-            spawn_file_cancel_async(active, tr.peer_addr, transfer_id.to_string());
+            if !tr.preparing {
+                spawn_file_cancel_async(active, tr.peer_addr, transfer_id.to_string());
+            }
             self.emit(AppEvent::FileTransferFinished {
                 transfer_id: transfer_id.to_string(),
                 peer_id: tr.peer_id,
@@ -316,7 +389,7 @@ impl Coordinator {
         let Ok(clean_sha256) = validate_sha256_hex(sha256_hex) else {
             return;
         };
-        if validate_identifier(transfer_id).is_err()
+        if validate_transfer_id(transfer_id).is_err()
             || validate_identifier(sender_id).is_err()
             || validate_file_size(file_size).is_err()
         {
@@ -327,6 +400,12 @@ impl Coordinator {
             return;
         };
         if sender_id == active.ephemeral_peer_id {
+            return;
+        }
+        let Some(peer) = active.peers.get(sender_id).cloned() else {
+            return;
+        };
+        if normalize_ip(peer.ip) != normalize_ip(peer_ip) {
             return;
         }
         match active
@@ -346,14 +425,12 @@ impl Coordinator {
             Err(ReplayCheckError::DuplicateMessage) => return,
         }
 
-        let Some(peer) = active.peers.get(sender_id).cloned() else {
-            return;
-        };
         let peer_addr = SocketAddr::new(peer.ip, peer.tcp_port);
 
-        // 画面ロック中等または未承諾オファー上限超過時は自動拒否してUIモーダルを出さない
+        // 画面ロック中等、未承諾オファー上限、または同時受信上限超過時は自動拒否してUIモーダルを出さない
         if self.state != AppStateKind::LoggedIn
             || active.pending_inbound_offers.len() >= MAX_PENDING_FILE_OFFERS
+            || active.active_inbound_transfers.len() >= MAX_CONCURRENT_FILE_TRANSFERS
         {
             spawn_file_response_async(active, peer_addr, transfer_id.to_string(), false);
             return;
@@ -388,70 +465,97 @@ impl Coordinator {
         timestamp: i64,
         now_unix: i64,
     ) {
-        if validate_identifier(transfer_id).is_err() || validate_identifier(sender_id).is_err() {
+        if validate_transfer_id(transfer_id).is_err() || validate_identifier(sender_id).is_err() {
             return;
         }
         let Some(active) = &mut self.active else {
             return;
         };
-        if let Err(skew_seconds) =
-            check_timestamp_window(timestamp, now_unix, DEFAULT_TIMESTAMP_WINDOW_SECS)
+        let norm_ip = normalize_ip(peer_ip);
+        let matched_kind = if active
+            .outbound_transfers
+            .get(transfer_id)
+            .is_some_and(|tr| tr.peer_id == sender_id && normalize_ip(tr.peer_addr.ip()) == norm_ip)
         {
-            if super::allow_anomaly_for(active, peer_ip) {
-                self.emit(AppEvent::ClockSkewDetected {
-                    peer_ip,
-                    skew_seconds,
-                });
+            Some(0u8)
+        } else if active
+            .active_inbound_transfers
+            .get(transfer_id)
+            .is_some_and(|tr| tr.peer_id == sender_id && normalize_ip(tr.peer_addr.ip()) == norm_ip)
+        {
+            Some(1u8)
+        } else if active
+            .pending_inbound_offers
+            .get(transfer_id)
+            .is_some_and(|o| o.peer_id == sender_id && normalize_ip(o.peer_addr.ip()) == norm_ip)
+        {
+            Some(2u8)
+        } else {
+            None
+        };
+        let Some(kind) = matched_kind else {
+            return;
+        };
+
+        let replay_key = format!("fcancel:{transfer_id}");
+        match active
+            .replay
+            .check_and_record(sender_id, &replay_key, timestamp, now_unix)
+        {
+            Ok(()) => {}
+            Err(ReplayCheckError::ClockSkew { skew_seconds }) => {
+                if super::allow_anomaly_for(active, peer_ip) {
+                    self.emit(AppEvent::ClockSkewDetected {
+                        peer_ip,
+                        skew_seconds,
+                    });
+                }
+                return;
             }
-            return;
+            Err(ReplayCheckError::DuplicateMessage) => return,
         }
 
-        if let Some(tr) = active.outbound_transfers.get(transfer_id)
-            && tr.peer_id == sender_id
-            && let Some(removed) = active.outbound_transfers.remove(transfer_id)
-        {
-            removed.cancel_token.cancel();
-            self.emit(AppEvent::FileTransferFinished {
-                transfer_id: transfer_id.to_string(),
-                peer_id: removed.peer_id,
-                filename: removed.filename,
-                is_sending: true,
-                ok: false,
-                message: "相手側によりファイル転送が中止されました".to_string(),
-            });
-            return;
-        }
-
-        if let Some(tr) = active.active_inbound_transfers.get(transfer_id)
-            && tr.peer_id == sender_id
-            && let Some(removed) = active.active_inbound_transfers.remove(transfer_id)
-        {
-            let peer_id = removed.peer_id.clone();
-            let filename = removed.filename.clone();
-            drop(removed);
-            self.emit(AppEvent::FileTransferFinished {
-                transfer_id: transfer_id.to_string(),
-                peer_id,
-                filename,
-                is_sending: false,
-                ok: false,
-                message: "送信側によりファイル転送が中止されました".to_string(),
-            });
-            return;
-        }
-
-        if let Some(offer) = active.pending_inbound_offers.get(transfer_id)
-            && offer.peer_id == sender_id
-            && let Some(removed) = active.pending_inbound_offers.remove(transfer_id)
-        {
-            self.emit(AppEvent::FileTransferFinished {
-                transfer_id: transfer_id.to_string(),
-                peer_id: removed.peer_id,
-                filename: removed.filename,
-                is_sending: false,
-                ok: false,
-                message: "送信側によりファイル送信要求が取り消されました".to_string(),
-            });
+        match kind {
+            0 => {
+                if let Some(removed) = active.outbound_transfers.remove(transfer_id) {
+                    removed.cancel_token.cancel();
+                    self.emit(AppEvent::FileTransferFinished {
+                        transfer_id: transfer_id.to_string(),
+                        peer_id: removed.peer_id,
+                        filename: removed.filename,
+                        is_sending: true,
+                        ok: false,
+                        message: "相手側によりファイル転送が中止されました".to_string(),
+                    });
+                }
+            }
+            1 => {
+                if let Some(removed) = active.active_inbound_transfers.remove(transfer_id) {
+                    let peer_id = removed.peer_id.clone();
+                    let filename = removed.filename.clone();
+                    drop(removed);
+                    self.emit(AppEvent::FileTransferFinished {
+                        transfer_id: transfer_id.to_string(),
+                        peer_id,
+                        filename,
+                        is_sending: false,
+                        ok: false,
+                        message: "送信側によりファイル転送が中止されました".to_string(),
+                    });
+                }
+            }
+            _ => {
+                if let Some(removed) = active.pending_inbound_offers.remove(transfer_id) {
+                    self.emit(AppEvent::FileTransferFinished {
+                        transfer_id: transfer_id.to_string(),
+                        peer_id: removed.peer_id,
+                        filename: removed.filename,
+                        is_sending: false,
+                        ok: false,
+                        message: "送信側によりファイル送信要求が取り消されました".to_string(),
+                    });
+                }
+            }
         }
     }
 
@@ -466,30 +570,47 @@ impl Coordinator {
         now_unix: i64,
         internal_tx: &mpsc::Sender<InternalMsg>,
     ) {
-        if validate_identifier(transfer_id).is_err() || validate_identifier(sender_id).is_err() {
+        if validate_transfer_id(transfer_id).is_err() || validate_identifier(sender_id).is_err() {
             return;
         }
         let Some(active) = &mut self.active else {
             return;
         };
-        if let Err(skew_seconds) =
-            check_timestamp_window(timestamp, now_unix, DEFAULT_TIMESTAMP_WINDOW_SECS)
-        {
-            if super::allow_anomaly_for(active, peer_ip) {
-                self.emit(AppEvent::ClockSkewDetected {
-                    peer_ip,
-                    skew_seconds,
-                });
-            }
+        let norm_ip = normalize_ip(peer_ip);
+        let valid_target = active
+            .outbound_transfers
+            .get(transfer_id)
+            .is_some_and(|tr| {
+                tr.peer_id == sender_id
+                    && normalize_ip(tr.peer_addr.ip()) == norm_ip
+                    && !tr.preparing
+                    && !tr.accepted
+            });
+        if !valid_target {
             return;
+        }
+
+        let replay_key = format!("fresp:{transfer_id}");
+        match active
+            .replay
+            .check_and_record(sender_id, &replay_key, timestamp, now_unix)
+        {
+            Ok(()) => {}
+            Err(ReplayCheckError::ClockSkew { skew_seconds }) => {
+                if super::allow_anomaly_for(active, peer_ip) {
+                    self.emit(AppEvent::ClockSkewDetected {
+                        peer_ip,
+                        skew_seconds,
+                    });
+                }
+                return;
+            }
+            Err(ReplayCheckError::DuplicateMessage) => return,
         }
 
         let Some(tr) = active.outbound_transfers.get_mut(transfer_id) else {
             return;
         };
-        if tr.peer_id != sender_id || tr.accepted {
-            return;
-        }
 
         if !accepted {
             let removed = active.outbound_transfers.remove(transfer_id);
@@ -570,125 +691,195 @@ impl Coordinator {
         });
     }
 
-    pub(super) fn handle_inbound_file_chunk(&mut self, chunk: InboundTcpFileChunk) {
+    pub(super) fn handle_inbound_file_chunk(
+        &mut self,
+        chunk: InboundTcpFileChunk,
+        internal_tx: &mpsc::Sender<InternalMsg>,
+    ) {
         let transfer_id = chunk.header.transfer_id.clone();
-        let (temp_disk_key, finished_result) = {
-            let Some(active) = &mut self.active else {
-                return;
-            };
-            let Ok(temp_disk_key) = active.keys.with_temp_disk_key(|k| Zeroizing::new(*k)) else {
-                return;
-            };
-            let Some(tr) = active.active_inbound_transfers.get_mut(&transfer_id) else {
-                return;
-            };
-            if tr.peer_id != chunk.header.sender_id {
-                return;
-            }
-            if tr
-                .temp_file
-                .total_plain_bytes()
-                .saturating_add(chunk.data.len() as u64)
-                > tr.expected_size
-            {
-                let removed = active.active_inbound_transfers.remove(&transfer_id);
-                if let Some(r) = removed {
-                    self.emit(AppEvent::FileTransferFinished {
-                        transfer_id,
-                        peer_id: r.peer_id,
-                        filename: r.filename,
-                        is_sending: false,
-                        ok: false,
-                        message: "受信データが宣言サイズを超過したため中断しました".to_string(),
-                    });
-                }
-                return;
-            }
-            if let Err(err) = tr.temp_file.append_encrypted_chunk(
-                &temp_disk_key,
-                chunk.header.chunk_index,
-                &chunk.data,
-            ) {
-                let removed = active.active_inbound_transfers.remove(&transfer_id);
-                if let Some(r) = removed {
-                    let msg = format!("ファイル受信中にエラーが発生しました: {err}");
-                    self.emit(AppEvent::FileTransferFinished {
-                        transfer_id,
-                        peer_id: r.peer_id,
-                        filename: r.filename,
-                        is_sending: false,
-                        ok: false,
-                        message: msg,
-                    });
-                }
-                return;
-            }
-
-            let cur = tr.temp_file.total_plain_bytes();
-            let total = tr.expected_size;
-            if cur >= total {
-                (
-                    Some(temp_disk_key),
-                    active.active_inbound_transfers.remove(&transfer_id),
-                )
-            } else {
-                if cur.saturating_sub(tr.last_reported_bytes) >= 256 * 1024 {
-                    tr.last_reported_bytes = cur;
-                    let ev = AppEvent::FileTransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        peer_id: tr.peer_id.clone(),
-                        filename: tr.filename.clone(),
-                        is_sending: false,
-                        transferred_bytes: cur,
-                        total_bytes: total,
-                    };
-                    self.emit(ev);
-                }
-                (None, None)
-            }
+        if validate_transfer_id(&transfer_id).is_err()
+            || validate_identifier(&chunk.header.sender_id).is_err()
+        {
+            return;
+        }
+        let now_unix = current_unix_timestamp();
+        let Some(active) = &mut self.active else {
+            return;
         };
+        if let Err(skew_seconds) = check_timestamp_window(
+            chunk.header.timestamp,
+            now_unix,
+            DEFAULT_TIMESTAMP_WINDOW_SECS,
+        ) {
+            if super::allow_anomaly_for(active, chunk.peer_ip) {
+                self.emit(AppEvent::ClockSkewDetected {
+                    peer_ip: chunk.peer_ip,
+                    skew_seconds,
+                });
+            }
+            return;
+        }
+        let Ok(temp_disk_key) = active.keys.with_temp_disk_key(|k| Zeroizing::new(*k)) else {
+            return;
+        };
+        let Some(tr) = active.active_inbound_transfers.get_mut(&transfer_id) else {
+            return;
+        };
+        if tr.peer_id != chunk.header.sender_id
+            || normalize_ip(tr.peer_addr.ip()) != normalize_ip(chunk.peer_ip)
+        {
+            return;
+        }
+        let Some(temp_file) = tr.temp_file.as_mut() else {
+            return;
+        };
+        if temp_file
+            .total_plain_bytes()
+            .saturating_add(chunk.data.len() as u64)
+            > tr.expected_size
+        {
+            let removed = active.active_inbound_transfers.remove(&transfer_id);
+            if let Some(r) = removed {
+                self.emit(AppEvent::FileTransferFinished {
+                    transfer_id,
+                    peer_id: r.peer_id,
+                    filename: r.filename,
+                    is_sending: false,
+                    ok: false,
+                    message: "受信データが宣言サイズを超過したため中断しました".to_string(),
+                });
+            }
+            return;
+        }
+        if let Err(err) =
+            temp_file.append_encrypted_chunk(&temp_disk_key, chunk.header.chunk_index, &chunk.data)
+        {
+            let removed = active.active_inbound_transfers.remove(&transfer_id);
+            if let Some(r) = removed {
+                let msg = format!("ファイル受信中にエラーが発生しました: {err}");
+                self.emit(AppEvent::FileTransferFinished {
+                    transfer_id,
+                    peer_id: r.peer_id,
+                    filename: r.filename,
+                    is_sending: false,
+                    ok: false,
+                    message: msg,
+                });
+            }
+            return;
+        }
 
-        if let (Some(key), Some(tr)) = (temp_disk_key, finished_result) {
-            let peer_id = tr.peer_id;
-            let filename = tr.filename;
+        let cur = temp_file.total_plain_bytes();
+        let total = tr.expected_size;
+        if cur >= total {
+            let Some(temp_file_owned) = tr.temp_file.take() else {
+                return;
+            };
+            let save_path = tr.save_path.clone();
             let expected_size = tr.expected_size;
-            let save_path = tr.save_path;
-            match tr.temp_file.finalize_and_verify(
-                &key,
-                &save_path,
-                expected_size,
-                &tr.expected_sha256_hex,
-            ) {
-                Ok(()) => {
-                    self.append_transfer_system_note(
-                        &peer_id,
-                        format!("[ファイル受信完了] {filename} ({expected_size} B)"),
-                    );
-                    self.emit(AppEvent::FileTransferFinished {
-                        transfer_id,
-                        peer_id,
-                        filename,
-                        is_sending: false,
-                        ok: true,
-                        message: "ファイルを受信・検証して保存しました".to_string(),
-                    });
+            let expected_sha256_hex = tr.expected_sha256_hex.clone();
+            let tx_fin = internal_tx.clone();
+            let cancel = active.cancel.clone();
+            let tid = transfer_id;
+            active.outbound_tasks.spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    temp_file_owned
+                        .finalize_and_verify(
+                            &temp_disk_key,
+                            &save_path,
+                            expected_size,
+                            &expected_sha256_hex,
+                        )
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("検証タスクエラー: {e}")));
+
+                tokio::select! {
+                    _ = cancel.cancelled() => {},
+                    _ = tx_fin.send(InternalMsg::FileFinalizeFinished {
+                        transfer_id: tid,
+                        result: res,
+                    }) => {},
                 }
-                Err(err) => {
-                    self.emit(AppEvent::FileTransferFinished {
-                        transfer_id,
-                        peer_id,
-                        filename,
-                        is_sending: false,
-                        ok: false,
-                        message: format!("ファイル検証に失敗しました: {err}"),
-                    });
-                }
+            });
+        } else if cur.saturating_sub(tr.last_reported_bytes) >= 256 * 1024 {
+            tr.last_reported_bytes = cur;
+            let ev = AppEvent::FileTransferProgress {
+                transfer_id,
+                peer_id: tr.peer_id.clone(),
+                filename: tr.filename.clone(),
+                is_sending: false,
+                transferred_bytes: cur,
+                total_bytes: total,
+            };
+            self.emit(ev);
+        }
+    }
+
+    pub(super) fn handle_file_finalize_finished(
+        &mut self,
+        transfer_id: &str,
+        result: Result<(), String>,
+    ) {
+        let removed = if let Some(active) = &mut self.active {
+            active.active_inbound_transfers.remove(transfer_id)
+        } else {
+            None
+        };
+        let Some(tr) = removed else {
+            return;
+        };
+        let peer_id = tr.peer_id;
+        let filename = tr.filename;
+        let expected_size = tr.expected_size;
+        match result {
+            Ok(()) => {
+                self.append_transfer_system_note(
+                    &peer_id,
+                    format!("[ファイル受信完了] {filename} ({expected_size} B)"),
+                );
+                self.emit(AppEvent::FileTransferFinished {
+                    transfer_id: transfer_id.to_string(),
+                    peer_id,
+                    filename,
+                    is_sending: false,
+                    ok: true,
+                    message: "ファイルを受信・検証して保存しました".to_string(),
+                });
+            }
+            Err(err_msg) => {
+                self.emit(AppEvent::FileTransferFinished {
+                    transfer_id: transfer_id.to_string(),
+                    peer_id,
+                    filename,
+                    is_sending: false,
+                    ok: false,
+                    message: format!("ファイル検証に失敗しました: {err_msg}"),
+                });
             }
         }
     }
 
-    pub(super) fn handle_inbound_file_stream_closed(&mut self, transfer_id: &str) {
-        let removed = if let Some(active) = &mut self.active {
+    pub(super) fn handle_inbound_file_stream_closed(
+        &mut self,
+        peer_ip: IpAddr,
+        sender_id: &str,
+        transfer_id: &str,
+    ) {
+        if validate_transfer_id(transfer_id).is_err() || validate_identifier(sender_id).is_err() {
+            return;
+        }
+        let norm_ip = normalize_ip(peer_ip);
+        let removed = if let Some(active) = &mut self.active
+            && active
+                .active_inbound_transfers
+                .get(transfer_id)
+                .is_some_and(|tr| {
+                    tr.temp_file.is_some()
+                        && tr.peer_id == sender_id
+                        && normalize_ip(tr.peer_addr.ip()) == norm_ip
+                }) {
             active.active_inbound_transfers.remove(transfer_id)
         } else {
             None

@@ -60,6 +60,24 @@ fn parse_u16_in_range(
     }
 }
 
+fn resolve_nic_selection_ip(
+    nics: &[NicCandidate],
+    previous_preferred: Option<&str>,
+    sel: isize,
+) -> Option<String> {
+    if sel <= 0 {
+        return None;
+    }
+    let idx = (sel as usize) - 1;
+    if let Some(nic) = nics.get(idx) {
+        Some(nic.ip.to_string())
+    } else if idx == nics.len() {
+        previous_preferred.map(ToString::to_string)
+    } else {
+        None
+    }
+}
+
 struct OptionsHandler {
     current_cfg: LocalConfig,
     nics: Vec<NicCandidate>,
@@ -123,11 +141,11 @@ impl ModalHandler for OptionsHandler {
             };
 
             let sel = unsafe { SendMessageW(self.hwnd_nic, CB_GETCURSEL, 0, 0) };
-            let preferred_nic_ip = if sel > 0 {
-                self.nics.get((sel as usize) - 1).map(|n| n.ip.to_string())
-            } else {
-                None
-            };
+            let preferred_nic_ip = resolve_nic_selection_ip(
+                &self.nics,
+                self.current_cfg.preferred_nic_ip.as_deref(),
+                sel,
+            );
 
             let mut next = self.current_cfg.clone();
             next.udp_port = udp_port;
@@ -219,6 +237,14 @@ pub(crate) fn show_options_dialog(
                     if cfg_clone.preferred_nic_ip.as_deref() == Some(&nic.ip.to_string()) {
                         selected_idx = i + 1;
                     }
+                }
+                if selected_idx == 0
+                    && let Some(saved_ip) = cfg_clone.preferred_nic_ip.as_deref()
+                {
+                    let label = format!("現在の指定を維持 ({saved_ip} - 未接続)");
+                    let w = to_wide(&label);
+                    SendMessageW(hwnd_nic, CB_ADDSTRING, 0, w.as_ptr() as LPARAM);
+                    selected_idx = nics.len() + 1;
                 }
                 SendMessageW(hwnd_nic, CB_SETCURSEL, selected_idx, 0);
             }
@@ -501,4 +527,40 @@ pub(crate) fn show_options_dialog(
         },
     );
     res.result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    fn sample_nic(ip: Ipv4Addr) -> NicCandidate {
+        NicCandidate {
+            if_index: 1,
+            friendly_name: "Ethernet".to_string(),
+            description: "Ethernet Adapter".to_string(),
+            ip,
+            prefix_len: 24,
+            broadcast: Ipv4Addr::new(192, 168, 1, 255),
+            if_type: 6,
+            has_ipv4_gateway: true,
+            is_virtual: false,
+        }
+    }
+
+    #[test]
+    fn resolve_nic_selection_ip_preserves_offline_preferred_nic() {
+        let nics = vec![sample_nic(Ipv4Addr::new(192, 168, 1, 10))];
+        assert_eq!(resolve_nic_selection_ip(&nics, Some("10.0.0.5"), 0), None);
+        assert_eq!(
+            resolve_nic_selection_ip(&nics, Some("10.0.0.5"), 1),
+            Some("192.168.1.10".to_string())
+        );
+        // 検出一覧外の既存指定選択肢 (index = nics.len() + 1) を選んだまま保存しても値が保持される
+        assert_eq!(
+            resolve_nic_selection_ip(&nics, Some("10.0.0.5"), 2),
+            Some("10.0.0.5".to_string())
+        );
+    }
 }

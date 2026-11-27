@@ -63,6 +63,7 @@ pub enum InboundTcpEvent {
     FileChunk(InboundTcpFileChunk),
     FileStreamClosed {
         peer_ip: IpAddr,
+        sender_id: String,
         transfer_id: String,
     },
     Anomaly(AnomalyEvent),
@@ -473,10 +474,11 @@ async fn handle_incoming_connection(
                     }
                 }
             }
-            if let Some((transfer_id, _)) = first_stream_key {
+            if let Some((transfer_id, sender_id)) = first_stream_key {
                 let _ = tx
                     .send(InboundTcpEvent::FileStreamClosed {
                         peer_ip,
+                        sender_id,
                         transfer_id,
                     })
                     .await;

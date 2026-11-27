@@ -1,16 +1,20 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{ActiveSession, Coordinator, InternalMsg, allow_anomaly_for, emit_event};
 use crate::app::state::AppEvent;
 use crate::crypto::replay::{
     DEFAULT_TIMESTAMP_WINDOW_SECS, ReplayCheckError, check_timestamp_window,
 };
-use crate::domain::model::{DeliveryState, InMemoryChatMessage, ReplyReference, ThreadKey};
+use crate::domain::model::{
+    DELETED_MESSAGE_PLACEHOLDER, DeliveryState, InMemoryChatMessage, PeerInfo, PeerOrigin,
+    ReplyReference, ThreadKey, UserStatus,
+};
 use crate::domain::protocol::TcpPayload;
 use crate::domain::validation::{
     contains_mention, sanitize_reply_reference, validate_and_normalize_display_name,
@@ -18,8 +22,46 @@ use crate::domain::validation::{
 };
 use crate::network::current_unix_timestamp;
 use crate::network::tcp_transport::{
-    InboundTcpMessage, send_broadcast_control, send_tcp_control_frame,
+    InboundTcpMessage, TCP_FALLBACK_PORT_START, send_broadcast_control, send_tcp_control_frame,
 };
+use crate::network::udp_discovery::normalize_ip;
+
+const MAX_PENDING_EARLY_DELETES: usize = 512;
+
+fn record_pending_early_delete(
+    map: &mut HashMap<(String, String), Instant>,
+    sender_id: &str,
+    message_id: &str,
+    now: Instant,
+) {
+    let ttl = Duration::from_secs(DEFAULT_TIMESTAMP_WINDOW_SECS as u64);
+    map.retain(|_, ts| now.saturating_duration_since(*ts) <= ttl);
+    if map.len() >= MAX_PENDING_EARLY_DELETES
+        && let Some((mut old_sid, mut old_mid)) = map
+            .iter()
+            .min_by_key(|(_, ts)| **ts)
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&(old_sid.clone(), old_mid.clone()));
+        old_sid.zeroize();
+        old_mid.zeroize();
+    }
+    map.insert((sender_id.to_string(), message_id.to_string()), now);
+}
+
+fn take_pending_early_delete(
+    map: &mut HashMap<(String, String), Instant>,
+    sender_id: &str,
+    message_id: &str,
+    now: Instant,
+) -> bool {
+    let ttl = Duration::from_secs(DEFAULT_TIMESTAMP_WINDOW_SECS as u64);
+    let key = (sender_id.to_string(), message_id.to_string());
+    let Some(recorded_at) = map.remove(&key) else {
+        return false;
+    };
+    now.saturating_duration_since(recorded_at) <= ttl
+}
 
 fn reply_payload_fields(
     reply_to: Option<&ReplyReference>,
@@ -207,6 +249,11 @@ impl Coordinator {
             {
                 return;
             }
+            if let Some(peer) = active.peers.get(sender_id)
+                && normalize_ip(peer.ip) != normalize_ip(peer_ip)
+            {
+                return;
+            }
 
             match active
                 .replay
@@ -245,45 +292,90 @@ impl Coordinator {
             } else {
                 ThreadKey::Peer(sender_id.to_string())
             };
-            let preview: String = clean_body
-                .replace(['\r', '\n'], " ")
-                .chars()
-                .take(60)
-                .collect();
-            let is_mentioned = contains_mention(&clean_body, &active.display_name);
-            let chat_msg = InMemoryChatMessage::new(
+            let early_deleted = take_pending_early_delete(
+                &mut active.pending_early_deletes,
+                sender_id,
+                message_id,
+                Instant::now(),
+            );
+            let preview: String = if early_deleted {
+                String::new()
+            } else {
+                clean_body
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .take(60)
+                    .collect()
+            };
+            let is_mentioned =
+                !early_deleted && contains_mention(&clean_body, &active.display_name);
+            let mut chat_msg = InMemoryChatMessage::new(
                 message_id.to_string(),
                 sender_id.to_string(),
                 clean_name.clone(),
-                clean_body,
+                if early_deleted {
+                    DELETED_MESSAGE_PLACEHOLDER.to_string()
+                } else {
+                    clean_body
+                },
                 timestamp,
                 DeliveryState::Received,
             )
             .with_reply_to(reply_to);
+            if early_deleted {
+                chat_msg.is_deleted = true;
+                chat_msg.recalculate_approx_bytes();
+            }
 
-            let push_res = {
+            let (push_res, peer_list_updated) = {
                 let mut log_guard = self
                     .shared_log
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut peer_list_updated = false;
+                if !is_broadcast && active.peers.get(sender_id).is_none() {
+                    let provisional = PeerInfo {
+                        peer_id: sender_id.to_string(),
+                        display_name: clean_name.clone(),
+                        ip: peer_ip,
+                        tcp_port: TCP_FALLBACK_PORT_START,
+                        status: UserStatus::Online,
+                        is_online: true,
+                        origin: PeerOrigin::Discovered,
+                        last_seen_unix: now_unix,
+                        unread_count: 0,
+                    };
+                    if active
+                        .peers
+                        .upsert_online_peer(provisional, &mut log_guard)
+                        .is_ok()
+                    {
+                        peer_list_updated = true;
+                    }
+                }
                 let res = log_guard.push_message(thread.clone(), chat_msg);
                 let new_count = log_guard.thread_len(&thread);
                 let total_bytes = log_guard.current_total_bytes();
-                (res, new_count, total_bytes)
+                ((res, new_count, total_bytes), peer_list_updated)
             };
 
+            if peer_list_updated {
+                events.push(AppEvent::PeerListChanged(active.peers.list_views()));
+            }
             if let (Ok(_), new_count, total_log_bytes) = push_res {
                 events.push(AppEvent::ThreadUpdated {
                     thread: thread.clone(),
                     new_count,
                     total_log_bytes,
                 });
-                events.push(AppEvent::IncomingMessageReceived {
-                    thread,
-                    sender_name: clean_name,
-                    preview,
-                    is_mentioned,
-                });
+                if !early_deleted {
+                    events.push(AppEvent::IncomingMessageReceived {
+                        thread,
+                        sender_name: clean_name,
+                        preview,
+                        is_mentioned,
+                    });
+                }
                 spawn_ack_reply_for(active, sender_id, message_id);
             }
         }
@@ -312,6 +404,12 @@ impl Coordinator {
             return;
         }
         if validate_identifier(message_id).is_err() || validate_identifier(receiver_id).is_err() {
+            return;
+        }
+        if let Some(active) = &self.active
+            && let Some(peer) = active.peers.get(receiver_id)
+            && normalize_ip(peer.ip) != normalize_ip(peer_ip)
+        {
             return;
         }
 
@@ -358,6 +456,11 @@ impl Coordinator {
             {
                 return;
             }
+            if let Some(peer) = active.peers.get(sender_id)
+                && normalize_ip(peer.ip) != normalize_ip(peer_ip)
+            {
+                return;
+            }
 
             let replay_key = format!("del:{message_id}");
             match active
@@ -390,6 +493,13 @@ impl Coordinator {
                     let new_count = log_guard.thread_len(&thread);
                     let total_log_bytes = log_guard.current_total_bytes();
                     updated = Some((thread, new_count, total_log_bytes));
+                } else {
+                    record_pending_early_delete(
+                        &mut active.pending_early_deletes,
+                        sender_id,
+                        message_id,
+                        Instant::now(),
+                    );
                 }
             }
         }
@@ -693,22 +803,18 @@ impl Coordinator {
             let len = log_guard.thread_len(&thread);
             (0..len).rev().find_map(|idx| {
                 let m = log_guard.get_message(&thread, idx)?;
-                if m.message_id == message_id {
-                    Some((
-                        m.body.clone(),
-                        m.timestamp,
-                        m.delivery.clone(),
-                        m.reply_to.clone(),
-                    ))
+                if m.message_id == message_id && !m.is_deleted {
+                    Some((m.body.clone(), m.delivery.clone(), m.reply_to.clone()))
                 } else {
                     None
                 }
             })
         };
 
-        let Some((body, timestamp, delivery, reply_to)) = found else {
+        let Some((body, delivery, reply_to)) = found else {
             return;
         };
+        let retry_timestamp = current_unix_timestamp();
 
         match (&thread, delivery) {
             (
@@ -723,6 +829,22 @@ impl Coordinator {
                     );
                     return;
                 };
+                {
+                    let mut log_guard = self
+                        .shared_log
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ =
+                        log_guard.refresh_message_timestamp(&thread, &message_id, retry_timestamp);
+                }
+                emit_event(
+                    &self.event_tx,
+                    &self.wake_ui,
+                    AppEvent::DeliveryUpdated {
+                        thread: thread.clone(),
+                        message_id: message_id.clone(),
+                    },
+                );
                 let target_addr = SocketAddr::new(peer.ip, peer.tcp_port);
                 let (reply_to_id, reply_to_sender, reply_to_preview) =
                     reply_payload_fields(reply_to.as_ref());
@@ -732,7 +854,7 @@ impl Coordinator {
                     sender_name: active.display_name.clone(),
                     is_broadcast: false,
                     body,
-                    timestamp,
+                    timestamp: retry_timestamp,
                     reply_to_id,
                     reply_to_sender,
                     reply_to_preview,
@@ -773,6 +895,22 @@ impl Coordinator {
                 if targets.is_empty() {
                     return;
                 }
+                {
+                    let mut log_guard = self
+                        .shared_log
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ =
+                        log_guard.refresh_message_timestamp(&thread, &message_id, retry_timestamp);
+                }
+                emit_event(
+                    &self.event_tx,
+                    &self.wake_ui,
+                    AppEvent::DeliveryUpdated {
+                        thread: thread.clone(),
+                        message_id: message_id.clone(),
+                    },
+                );
 
                 let (reply_to_id, reply_to_sender, reply_to_preview) =
                     reply_payload_fields(reply_to.as_ref());
@@ -782,7 +920,7 @@ impl Coordinator {
                     sender_name: active.display_name.clone(),
                     is_broadcast: true,
                     body,
-                    timestamp,
+                    timestamp: retry_timestamp,
                     reply_to_id,
                     reply_to_sender,
                     reply_to_preview,

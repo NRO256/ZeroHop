@@ -186,7 +186,7 @@ pub(crate) fn show_message_detail_dialog(
                 "閉じる(&X)",
                 true,
                 s(458),
-                s(326),
+                btn_y,
                 s(110),
                 s(30),
             );
