@@ -15,17 +15,9 @@ pub struct CacheWipeReport {
     pub removed_dirs: usize,
 }
 
-#[allow(clippy::permissions_set_readonly_false)]
 pub(crate) fn clear_readonly_if_needed(path: &Path, is_dir: bool) {
-    if is_dir {
-        return;
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        let mut perms = meta.permissions();
-        if perms.readonly() {
-            perms.set_readonly(false);
-            let _ = std::fs::set_permissions(path, perms);
-        }
+    if !is_dir {
+        crate::storage::clear_readonly_attribute(path);
     }
 }
 

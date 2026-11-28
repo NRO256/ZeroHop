@@ -188,17 +188,28 @@ pub async fn read_tcp_control_frame(
     decode_tcp_control_body(msg_key, &header, &remaining).map_err(TcpReadError::Protocol)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn send_file_chunks_stream(
-    target: SocketAddr,
-    msg_key: Zeroizing<[u8; 32]>,
-    transfer_id: String,
-    sender_id: String,
-    file_path: PathBuf,
-    expected_size: u64,
-    cancel: CancellationToken,
-    progress_tx: mpsc::Sender<u64>,
-) -> Result<(), NetworkError> {
+pub struct FileChunkSendParams {
+    pub target: SocketAddr,
+    pub msg_key: Zeroizing<[u8; 32]>,
+    pub transfer_id: String,
+    pub sender_id: String,
+    pub file_path: PathBuf,
+    pub expected_size: u64,
+    pub cancel: CancellationToken,
+    pub progress_tx: mpsc::Sender<u64>,
+}
+
+pub async fn send_file_chunks_stream(params: FileChunkSendParams) -> Result<(), NetworkError> {
+    let FileChunkSendParams {
+        target,
+        msg_key,
+        transfer_id,
+        sender_id,
+        file_path,
+        expected_size,
+        cancel,
+        progress_tx,
+    } = params;
     let file = std::fs::File::open(&file_path)?;
     let mut reader = BufReader::with_capacity(MAX_FILE_CHUNK_RAW_BYTES, file);
 
@@ -326,6 +337,142 @@ async fn read_preamble_or_eof(
     Ok(Some(preamble))
 }
 
+async fn read_exact_with_timeout(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    timeout_dur: std::time::Duration,
+) -> Result<(), TcpReadError> {
+    tokio::time::timeout(timeout_dur, stream.read_exact(buf))
+        .await
+        .map_err(|_| TcpReadError::Timeout)
+        .and_then(|r| r.map(|_| ()).map_err(TcpReadError::Io))
+}
+
+async fn handle_control_json_frame(
+    stream: &mut TcpStream,
+    peer_ip: IpAddr,
+    msg_key: &[u8; 32],
+    header: &crate::domain::protocol::TcpFrameHeader,
+    tx: &mpsc::Sender<InboundTcpEvent>,
+    anomaly_limiter: &Arc<Mutex<AnomalyRateLimiter>>,
+) {
+    let mut remaining = vec![0u8; header.remaining_len];
+    if let Err(err) = read_exact_with_timeout(stream, &mut remaining, TCP_READ_TIMEOUT).await {
+        report_tcp_read_anomaly(&err, peer_ip, tx, anomaly_limiter).await;
+        return;
+    }
+    match decode_tcp_control_body(msg_key, header, &remaining) {
+        Ok(payload) => {
+            let _ = tx
+                .send(InboundTcpEvent::Payload(InboundTcpMessage {
+                    peer_ip,
+                    payload,
+                }))
+                .await;
+        }
+        Err(err) => {
+            report_tcp_read_anomaly(&TcpReadError::Protocol(err), peer_ip, tx, anomaly_limiter)
+                .await;
+        }
+    }
+}
+
+async fn handle_file_chunk_stream(
+    stream: &mut TcpStream,
+    peer_ip: IpAddr,
+    msg_key: &[u8; 32],
+    initial_header: crate::domain::protocol::TcpFrameHeader,
+    tx: &mpsc::Sender<InboundTcpEvent>,
+    anomaly_limiter: &Arc<Mutex<AnomalyRateLimiter>>,
+) {
+    let mut current_header = initial_header;
+    let mut first_stream_key: Option<(String, String)> = None;
+    loop {
+        let mut remaining = vec![0u8; current_header.remaining_len];
+        if let Err(err) = read_exact_with_timeout(stream, &mut remaining, TCP_READ_TIMEOUT).await {
+            report_tcp_read_anomaly(&err, peer_ip, tx, anomaly_limiter).await;
+            break;
+        }
+
+        match decode_tcp_file_chunk_body(msg_key, &current_header, &remaining) {
+            Ok((chunk_header, data)) => {
+                match &first_stream_key {
+                    None => {
+                        first_stream_key = Some((
+                            chunk_header.transfer_id.clone(),
+                            chunk_header.sender_id.clone(),
+                        ));
+                    }
+                    Some((tid, sid))
+                        if tid != &chunk_header.transfer_id || sid != &chunk_header.sender_id =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+                if tx
+                    .send(InboundTcpEvent::FileChunk(InboundTcpFileChunk {
+                        peer_ip,
+                        header: chunk_header,
+                        data,
+                    }))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(err) => {
+                report_tcp_read_anomaly(&TcpReadError::Protocol(err), peer_ip, tx, anomaly_limiter)
+                    .await;
+                break;
+            }
+        }
+
+        match read_preamble_or_eof(stream).await {
+            Ok(Some(next_preamble)) => match validate_tcp_frame_preamble(&next_preamble) {
+                Ok(next_hdr) if next_hdr.frame_kind == FrameKind::FileChunk => {
+                    current_header = next_hdr;
+                }
+                Ok(next_hdr) => {
+                    report_tcp_read_anomaly(
+                        &TcpReadError::UnsupportedKind(next_hdr.frame_kind as u8),
+                        peer_ip,
+                        tx,
+                        anomaly_limiter,
+                    )
+                    .await;
+                    break;
+                }
+                Err(err) => {
+                    report_tcp_read_anomaly(
+                        &TcpReadError::Protocol(err),
+                        peer_ip,
+                        tx,
+                        anomaly_limiter,
+                    )
+                    .await;
+                    break;
+                }
+            },
+            Ok(None) => break,
+            Err(err) => {
+                report_tcp_read_anomaly(&err, peer_ip, tx, anomaly_limiter).await;
+                break;
+            }
+        }
+    }
+    if let Some((transfer_id, sender_id)) = first_stream_key {
+        let _ = tx
+            .send(InboundTcpEvent::FileStreamClosed {
+                peer_ip,
+                sender_id,
+                transfer_id,
+            })
+            .await;
+    }
+}
+
 async fn handle_incoming_connection(
     mut stream: TcpStream,
     peer_ip: IpAddr,
@@ -335,10 +482,7 @@ async fn handle_incoming_connection(
 ) {
     let mut preamble = [0u8; TCP_PREAMBLE_LEN];
     if let Err(err) =
-        tokio::time::timeout(TCP_PREAMBLE_READ_TIMEOUT, stream.read_exact(&mut preamble))
-            .await
-            .map_err(|_| TcpReadError::Timeout)
-            .and_then(|r| r.map_err(TcpReadError::Io))
+        read_exact_with_timeout(&mut stream, &mut preamble, TCP_PREAMBLE_READ_TIMEOUT).await
     {
         report_tcp_read_anomaly(&err, peer_ip, &tx, &anomaly_limiter).await;
         return;
@@ -355,134 +499,26 @@ async fn handle_incoming_connection(
 
     match header.frame_kind {
         FrameKind::ControlJson => {
-            let mut remaining = vec![0u8; header.remaining_len];
-            if let Err(err) =
-                tokio::time::timeout(TCP_READ_TIMEOUT, stream.read_exact(&mut remaining))
-                    .await
-                    .map_err(|_| TcpReadError::Timeout)
-                    .and_then(|r| r.map_err(TcpReadError::Io))
-            {
-                report_tcp_read_anomaly(&err, peer_ip, &tx, &anomaly_limiter).await;
-                return;
-            }
-            match decode_tcp_control_body(&msg_key, &header, &remaining) {
-                Ok(payload) => {
-                    let _ = tx
-                        .send(InboundTcpEvent::Payload(InboundTcpMessage {
-                            peer_ip,
-                            payload,
-                        }))
-                        .await;
-                }
-                Err(err) => {
-                    report_tcp_read_anomaly(
-                        &TcpReadError::Protocol(err),
-                        peer_ip,
-                        &tx,
-                        &anomaly_limiter,
-                    )
-                    .await;
-                }
-            }
+            handle_control_json_frame(
+                &mut stream,
+                peer_ip,
+                &msg_key,
+                &header,
+                &tx,
+                &anomaly_limiter,
+            )
+            .await;
         }
         FrameKind::FileChunk => {
-            let mut current_header = header;
-            let mut first_stream_key: Option<(String, String)> = None;
-            loop {
-                let mut remaining = vec![0u8; current_header.remaining_len];
-                if let Err(err) =
-                    tokio::time::timeout(TCP_READ_TIMEOUT, stream.read_exact(&mut remaining))
-                        .await
-                        .map_err(|_| TcpReadError::Timeout)
-                        .and_then(|r| r.map_err(TcpReadError::Io))
-                {
-                    report_tcp_read_anomaly(&err, peer_ip, &tx, &anomaly_limiter).await;
-                    break;
-                }
-
-                match decode_tcp_file_chunk_body(&msg_key, &current_header, &remaining) {
-                    Ok((chunk_header, data)) => {
-                        match &first_stream_key {
-                            None => {
-                                first_stream_key = Some((
-                                    chunk_header.transfer_id.clone(),
-                                    chunk_header.sender_id.clone(),
-                                ));
-                            }
-                            Some((tid, sid))
-                                if tid != &chunk_header.transfer_id
-                                    || sid != &chunk_header.sender_id =>
-                            {
-                                break;
-                            }
-                            _ => {}
-                        }
-                        if tx
-                            .send(InboundTcpEvent::FileChunk(InboundTcpFileChunk {
-                                peer_ip,
-                                header: chunk_header,
-                                data,
-                            }))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        report_tcp_read_anomaly(
-                            &TcpReadError::Protocol(err),
-                            peer_ip,
-                            &tx,
-                            &anomaly_limiter,
-                        )
-                        .await;
-                        break;
-                    }
-                }
-
-                match read_preamble_or_eof(&mut stream).await {
-                    Ok(Some(next_preamble)) => match validate_tcp_frame_preamble(&next_preamble) {
-                        Ok(next_hdr) if next_hdr.frame_kind == FrameKind::FileChunk => {
-                            current_header = next_hdr;
-                        }
-                        Ok(next_hdr) => {
-                            report_tcp_read_anomaly(
-                                &TcpReadError::UnsupportedKind(next_hdr.frame_kind as u8),
-                                peer_ip,
-                                &tx,
-                                &anomaly_limiter,
-                            )
-                            .await;
-                            break;
-                        }
-                        Err(err) => {
-                            report_tcp_read_anomaly(
-                                &TcpReadError::Protocol(err),
-                                peer_ip,
-                                &tx,
-                                &anomaly_limiter,
-                            )
-                            .await;
-                            break;
-                        }
-                    },
-                    Ok(None) => break,
-                    Err(err) => {
-                        report_tcp_read_anomaly(&err, peer_ip, &tx, &anomaly_limiter).await;
-                        break;
-                    }
-                }
-            }
-            if let Some((transfer_id, sender_id)) = first_stream_key {
-                let _ = tx
-                    .send(InboundTcpEvent::FileStreamClosed {
-                        peer_ip,
-                        sender_id,
-                        transfer_id,
-                    })
-                    .await;
-            }
+            handle_file_chunk_stream(
+                &mut stream,
+                peer_ip,
+                &msg_key,
+                header,
+                &tx,
+                &anomaly_limiter,
+            )
+            .await;
         }
     }
 }

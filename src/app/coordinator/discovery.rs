@@ -18,7 +18,8 @@ use crate::network::current_unix_timestamp;
 use crate::network::nic::resolve_active_nic_from_str;
 use crate::network::tcp_transport::send_tcp_control_frame;
 use crate::network::udp_discovery::{
-    UdpProcessOutcome, normalize_ip, process_udp_datagram, send_encrypted_beacon,
+    UdpDatagramContext, UdpProcessOutcome, normalize_ip, process_udp_datagram,
+    send_encrypted_beacon,
 };
 
 const MAX_PEER_SEQ_TRACKED: usize = 512;
@@ -143,12 +144,14 @@ impl Coordinator {
                 Err(_) => return,
             };
             process_udp_datagram(
-                &beacon_key,
-                &active.ephemeral_peer_id,
-                src_addr.ip(),
-                data,
-                Instant::now(),
-                current_unix_timestamp(),
+                UdpDatagramContext {
+                    beacon_key: &beacon_key,
+                    self_peer_id: &active.ephemeral_peer_id,
+                    src_ip: src_addr.ip(),
+                    datagram: data,
+                    now_inst: Instant::now(),
+                    now_unix: current_unix_timestamp(),
+                },
                 &mut active.udp_ip_limiter,
                 &mut anom_guard,
             )

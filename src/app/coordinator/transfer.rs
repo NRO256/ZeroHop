@@ -19,7 +19,7 @@ use crate::domain::validation::{
 };
 use crate::network::current_unix_timestamp;
 use crate::network::tcp_transport::{
-    InboundTcpFileChunk, send_file_chunks_stream, send_tcp_control_frame,
+    FileChunkSendParams, InboundTcpFileChunk, send_file_chunks_stream, send_tcp_control_frame,
 };
 use crate::network::udp_discovery::normalize_ip;
 use crate::storage::transfer_store::{EncryptedTransferTempFile, compute_file_sha256_streaming};
@@ -661,16 +661,16 @@ impl Coordinator {
         let tx_done = internal_tx.clone();
         let tid_done = transfer_id.to_string();
         active.outbound_tasks.spawn(async move {
-            let res = send_file_chunks_stream(
-                peer_addr,
+            let res = send_file_chunks_stream(FileChunkSendParams {
+                target: peer_addr,
                 msg_key,
-                tid_done.clone(),
-                my_id,
+                transfer_id: tid_done.clone(),
+                sender_id: my_id,
                 file_path,
-                file_size,
-                cancel_token,
-                prog_tx,
-            )
+                expected_size: file_size,
+                cancel: cancel_token,
+                progress_tx: prog_tx,
+            })
             .await
             .map_err(|e| e.to_string());
             let _ = tx_done

@@ -53,17 +53,28 @@ pub enum UdpProcessOutcome {
     Ignored,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct UdpDatagramContext<'a> {
+    pub beacon_key: &'a [u8; 32],
+    pub self_peer_id: &'a str,
+    pub src_ip: IpAddr,
+    pub datagram: &'a [u8],
+    pub now_inst: Instant,
+    pub now_unix: i64,
+}
+
 pub fn process_udp_datagram(
-    beacon_key: &[u8; 32],
-    self_peer_id: &str,
-    src_ip: IpAddr,
-    datagram: &[u8],
-    now_inst: Instant,
-    now_unix: i64,
+    ctx: UdpDatagramContext<'_>,
     ip_limiter: &mut UdpIpRateLimiter,
     anomaly_limiter: &mut AnomalyRateLimiter,
 ) -> UdpProcessOutcome {
+    let UdpDatagramContext {
+        beacon_key,
+        self_peer_id,
+        src_ip,
+        datagram,
+        now_inst,
+        now_unix,
+    } = ctx;
     if datagram.len() < UDP_HEADER_LEN || datagram[0..4] != UDP_MAGIC {
         return UdpProcessOutcome::Ignored;
     }
@@ -265,6 +276,29 @@ mod tests {
 
     use super::*;
 
+    fn call_process_udp(
+        beacon_key: &[u8; 32],
+        self_peer_id: &str,
+        src_ip: IpAddr,
+        datagram: &[u8],
+        now_inst: Instant,
+        now_unix: i64,
+        limiters: (&mut UdpIpRateLimiter, &mut AnomalyRateLimiter),
+    ) -> UdpProcessOutcome {
+        process_udp_datagram(
+            UdpDatagramContext {
+                beacon_key,
+                self_peer_id,
+                src_ip,
+                datagram,
+                now_inst,
+                now_unix,
+            },
+            limiters.0,
+            limiters.1,
+        )
+    }
+
     #[test]
     fn process_udp_accepts_valid_beacon_and_bye_and_rejects_unauthenticated() {
         let room_key = [0x11u8; 32];
@@ -286,15 +320,14 @@ mod tests {
             advertised_ip: Some(src_ip),
         };
         let frame = encode_udp_frame(&room_key, &beacon).unwrap();
-        let outcome = process_udp_datagram(
+        let outcome = call_process_udp(
             &room_key,
             "peer-self",
             src_ip,
             &frame,
             inst,
             now,
-            &mut ip_lim,
-            &mut anom_lim,
+            (&mut ip_lim, &mut anom_lim),
         );
         assert_eq!(
             outcome,
@@ -321,15 +354,14 @@ mod tests {
         };
         let self_frame = encode_udp_frame(&room_key, &self_beacon).unwrap();
         assert_eq!(
-            process_udp_datagram(
+            call_process_udp(
                 &room_key,
                 "peer-self",
                 src_ip,
                 &self_frame,
                 inst,
                 now,
-                &mut ip_lim,
-                &mut anom_lim,
+                (&mut ip_lim, &mut anom_lim),
             ),
             UdpProcessOutcome::Ignored
         );
@@ -343,29 +375,27 @@ mod tests {
         };
         let fake_bye_frame = encode_udp_frame(&other_key, &fake_bye).unwrap();
         assert_eq!(
-            process_udp_datagram(
+            call_process_udp(
                 &room_key,
                 "peer-self",
                 src_ip,
                 &fake_bye_frame,
                 inst,
                 now,
-                &mut ip_lim,
-                &mut anom_lim,
+                (&mut ip_lim, &mut anom_lim),
             ),
             UdpProcessOutcome::Anomaly(AnomalyEvent::KeyMismatch { peer_ip: src_ip })
         );
         // 同一 IP 60秒内2回目の異常通知は Ignored
         assert_eq!(
-            process_udp_datagram(
+            call_process_udp(
                 &room_key,
                 "peer-self",
                 src_ip,
                 &fake_bye_frame,
                 inst,
                 now,
-                &mut ip_lim,
-                &mut anom_lim,
+                (&mut ip_lim, &mut anom_lim),
             ),
             UdpProcessOutcome::Ignored
         );
@@ -380,15 +410,14 @@ mod tests {
         };
         let skewed_frame = encode_udp_frame(&room_key, &skewed).unwrap();
         assert_eq!(
-            process_udp_datagram(
+            call_process_udp(
                 &room_key,
                 "peer-self",
                 ip2,
                 &skewed_frame,
                 inst,
                 now,
-                &mut ip_lim,
-                &mut anom_lim,
+                (&mut ip_lim, &mut anom_lim),
             ),
             UdpProcessOutcome::Anomaly(AnomalyEvent::ClockSkew {
                 peer_ip: ip2,
@@ -400,15 +429,14 @@ mod tests {
         let mut wrong_ver = frame.clone();
         wrong_ver[5] = 3;
         assert_eq!(
-            process_udp_datagram(
+            call_process_udp(
                 &room_key,
                 "peer-self",
                 ip3,
                 &wrong_ver,
                 inst,
                 now,
-                &mut ip_lim,
-                &mut anom_lim,
+                (&mut ip_lim, &mut anom_lim),
             ),
             UdpProcessOutcome::Anomaly(AnomalyEvent::ProtocolVersionMismatch {
                 peer_ip: ip3,
@@ -436,15 +464,14 @@ mod tests {
 
         for _ in 0..10 {
             assert!(matches!(
-                process_udp_datagram(
+                call_process_udp(
                     &room_key,
                     "self",
                     src_ip,
                     &frame,
                     inst,
                     now,
-                    &mut ip_lim,
-                    &mut anom_lim,
+                    (&mut ip_lim, &mut anom_lim),
                 ),
                 UdpProcessOutcome::Bye { .. }
             ));
@@ -452,15 +479,14 @@ mod tests {
 
         // 11件目は復号前にレート制限で Ignored
         assert_eq!(
-            process_udp_datagram(
+            call_process_udp(
                 &room_key,
                 "self",
                 src_ip,
                 &frame,
                 inst,
                 now,
-                &mut ip_lim,
-                &mut anom_lim,
+                (&mut ip_lim, &mut anom_lim),
             ),
             UdpProcessOutcome::Ignored
         );
@@ -479,15 +505,14 @@ mod tests {
         // 非 ZHOP ゴミパケットを15連投しても ip_limiter 枠を消費しない
         for _ in 0..15 {
             assert_eq!(
-                process_udp_datagram(
+                call_process_udp(
                     &room_key,
                     "self",
                     attacker_ip,
                     b"NOISE_PACKET",
                     inst,
                     now,
-                    &mut ip_lim,
-                    &mut anom_lim,
+                    (&mut ip_lim, &mut anom_lim),
                 ),
                 UdpProcessOutcome::Ignored
             );
@@ -505,15 +530,14 @@ mod tests {
         };
         let frame = encode_udp_frame(&room_key, &reflected_beacon).unwrap();
         assert_eq!(
-            process_udp_datagram(
+            call_process_udp(
                 &room_key,
                 "self",
                 attacker_ip,
                 &frame,
                 inst,
                 now,
-                &mut ip_lim,
-                &mut anom_lim,
+                (&mut ip_lim, &mut anom_lim),
             ),
             UdpProcessOutcome::Ignored
         );
@@ -530,15 +554,14 @@ mod tests {
         };
         let zero_frame = encode_udp_frame(&room_key, &zero_seq).unwrap();
         assert_eq!(
-            process_udp_datagram(
+            call_process_udp(
                 &room_key,
                 "self",
                 real_ip,
                 &zero_frame,
                 inst,
                 now,
-                &mut ip_lim,
-                &mut anom_lim,
+                (&mut ip_lim, &mut anom_lim),
             ),
             UdpProcessOutcome::Ignored
         );
@@ -551,15 +574,14 @@ mod tests {
         };
         let long_frame = encode_udp_frame(&room_key, &long_id).unwrap();
         assert_eq!(
-            process_udp_datagram(
+            call_process_udp(
                 &room_key,
                 "self",
                 real_ip,
                 &long_frame,
                 inst,
                 now,
-                &mut ip_lim,
-                &mut anom_lim,
+                (&mut ip_lim, &mut anom_lim),
             ),
             UdpProcessOutcome::Ignored
         );

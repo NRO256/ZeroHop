@@ -346,14 +346,7 @@ mod tests {
         assert!(matches!(outcome, ConfigSaveOutcome::SkippedReadOnly { .. }));
 
         // 掃除前に読み取り専用属性を解除
-        #[allow(clippy::permissions_set_readonly_false)]
-        {
-            let mut reset = std::fs::metadata(paths.config_path())
-                .unwrap()
-                .permissions();
-            reset.set_readonly(false);
-            std::fs::set_permissions(paths.config_path(), reset).unwrap();
-        }
+        crate::storage::clear_readonly_attribute(&paths.config_path());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
