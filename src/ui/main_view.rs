@@ -51,12 +51,13 @@ use super::state_helpers::{
 use super::theme::{apply_listview_explorer_theme, scale_dpi};
 use super::transfer_ui::{process_pending_file_offers, sync_file_transfer_button};
 use super::{
-    IDC_MAIN_CHAT_LIST, IDC_MAIN_FILE_BTN, IDC_MAIN_INPUT_EDIT, IDC_MAIN_NOTICE,
-    IDC_MAIN_PEER_LABEL, IDC_MAIN_PEER_LIST, IDC_MAIN_REPLY_CLEAR_BTN, IDC_MAIN_REPLY_LABEL,
-    IDC_MAIN_SEND_BTN, IDC_MAIN_STATUSBAR, IDC_MAIN_THREAD_HEADER, WM_APP_OPEN_DETAIL,
-    default_chat_log_filename, format_chat_log_export_text, format_unix_datetime,
-    format_unix_time_hms, is_message_retryable, make_child_control, read_window_text_zeroizing,
-    resolve_migrated_thread, summarize_message_body, to_wide, write_utf16_buf,
+    ChildControlSpec, ControlClass, IDC_MAIN_CHAT_LIST, IDC_MAIN_FILE_BTN, IDC_MAIN_INPUT_EDIT,
+    IDC_MAIN_NOTICE, IDC_MAIN_PEER_LABEL, IDC_MAIN_PEER_LIST, IDC_MAIN_REPLY_CLEAR_BTN,
+    IDC_MAIN_REPLY_LABEL, IDC_MAIN_SEND_BTN, IDC_MAIN_STATUSBAR, IDC_MAIN_THREAD_HEADER,
+    WM_APP_OPEN_DETAIL, create_child_control, default_chat_log_filename,
+    format_chat_log_export_text, format_unix_datetime, format_unix_time_hms, is_message_retryable,
+    read_window_text_zeroizing, resolve_migrated_thread, summarize_message_body, to_wide,
+    write_utf16_buf,
 };
 
 const SUBCLASS_ID_CHAT_LIST: usize = 201;
@@ -249,57 +250,54 @@ pub(crate) fn create_main_controls(
     bold_font: HFONT,
     high_contrast: bool,
 ) -> MainControlHandles {
-    let static_w = to_wide("STATIC");
-    let listbox_w = to_wide("LISTBOX");
-    let edit_w = to_wide("EDIT");
-    let button_w = to_wide("BUTTON");
-
     let static_style = WS_CHILD | SS_LEFT | SS_NOPREFIX;
 
-    let peer_label = make_child_control(
+    let peer_label = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        static_w.as_ptr(),
+        ControlClass::Str("STATIC"),
         "接続先(&P):",
-        0,
         static_style,
         IDC_MAIN_PEER_LABEL,
         ui_font,
+    ));
+    let peer_list = create_child_control(
+        &ChildControlSpec::new(
+            hwnd_parent,
+            hinst,
+            ControlClass::Str("LISTBOX"),
+            "",
+            WS_CHILD
+                | WS_BORDER
+                | WS_VSCROLL
+                | WS_TABSTOP
+                | (LBS_NOTIFY as u32)
+                | (LBS_NOINTEGRALHEIGHT as u32),
+            IDC_MAIN_PEER_LIST,
+            ui_font,
+        )
+        .with_ex_style(WS_EX_CLIENTEDGE),
     );
-    let peer_list = make_child_control(
+    let thread_header = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        listbox_w.as_ptr(),
-        "",
-        WS_EX_CLIENTEDGE,
-        WS_CHILD
-            | WS_BORDER
-            | WS_VSCROLL
-            | WS_TABSTOP
-            | (LBS_NOTIFY as u32)
-            | (LBS_NOINTEGRALHEIGHT as u32),
-        IDC_MAIN_PEER_LIST,
-        ui_font,
-    );
-    let thread_header = make_child_control(
-        hwnd_parent,
-        hinst,
-        static_w.as_ptr(),
+        ControlClass::Str("STATIC"),
         "全体チャット（全員）",
-        0,
         static_style,
         IDC_MAIN_THREAD_HEADER,
         bold_font,
-    );
-    let notice = make_child_control(
-        hwnd_parent,
-        hinst,
-        edit_w.as_ptr(),
-        "",
-        WS_EX_CLIENTEDGE,
-        WS_CHILD | WS_TABSTOP | (ES_READONLY as u32) | (ES_AUTOHSCROLL as u32),
-        IDC_MAIN_NOTICE,
-        ui_font,
+    ));
+    let notice = create_child_control(
+        &ChildControlSpec::new(
+            hwnd_parent,
+            hinst,
+            ControlClass::Str("EDIT"),
+            "",
+            WS_CHILD | WS_TABSTOP | (ES_READONLY as u32) | (ES_AUTOHSCROLL as u32),
+            IDC_MAIN_NOTICE,
+            ui_font,
+        )
+        .with_ex_style(WS_EX_CLIENTEDGE),
     );
     let chat_list = unsafe {
         let hwnd = CreateWindowExW(
@@ -342,41 +340,41 @@ pub(crate) fn create_main_controls(
         );
         hwnd
     };
-    let reply_label = make_child_control(
+    let reply_label = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        static_w.as_ptr(),
+        ControlClass::Str("STATIC"),
         "",
-        0,
         static_style,
         IDC_MAIN_REPLY_LABEL,
         ui_font,
-    );
-    let reply_clear_btn = make_child_control(
+    ));
+    let reply_clear_btn = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        button_w.as_ptr(),
+        ControlClass::Str("BUTTON"),
         "解除",
-        0,
         WS_CHILD | WS_TABSTOP | (BS_PUSHBUTTON as u32),
         IDC_MAIN_REPLY_CLEAR_BTN,
         ui_font,
-    );
-    let input_edit = make_child_control(
-        hwnd_parent,
-        hinst,
-        edit_w.as_ptr(),
-        "",
-        WS_EX_CLIENTEDGE,
-        WS_CHILD
-            | WS_BORDER
-            | WS_VSCROLL
-            | WS_TABSTOP
-            | (ES_MULTILINE as u32)
-            | (ES_WANTRETURN as u32)
-            | (ES_AUTOVSCROLL as u32),
-        IDC_MAIN_INPUT_EDIT,
-        ui_font,
+    ));
+    let input_edit = create_child_control(
+        &ChildControlSpec::new(
+            hwnd_parent,
+            hinst,
+            ControlClass::Str("EDIT"),
+            "",
+            WS_CHILD
+                | WS_BORDER
+                | WS_VSCROLL
+                | WS_TABSTOP
+                | (ES_MULTILINE as u32)
+                | (ES_WANTRETURN as u32)
+                | (ES_AUTOVSCROLL as u32),
+            IDC_MAIN_INPUT_EDIT,
+            ui_font,
+        )
+        .with_ex_style(WS_EX_CLIENTEDGE),
     );
     unsafe {
         SendMessageW(input_edit, EM_SETLIMITTEXT, 16_384, 0);
@@ -392,36 +390,33 @@ pub(crate) fn create_main_controls(
         "メッセージを入力 (Enter で送信 / Shift+Enter で改行)",
     );
 
-    let send_btn = make_child_control(
+    let send_btn = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        button_w.as_ptr(),
+        ControlClass::Str("BUTTON"),
         "送信(&S)",
-        0,
         WS_CHILD | WS_TABSTOP | (BS_PUSHBUTTON as u32),
         IDC_MAIN_SEND_BTN,
         ui_font,
-    );
-    let file_btn = make_child_control(
+    ));
+    let file_btn = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        button_w.as_ptr(),
+        ControlClass::Str("BUTTON"),
         "ファイル(&F)...",
-        0,
         WS_CHILD | WS_TABSTOP | (BS_PUSHBUTTON as u32),
         IDC_MAIN_FILE_BTN,
         ui_font,
-    );
-    let statusbar = make_child_control(
+    ));
+    let statusbar = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        STATUSCLASSNAMEW,
+        ControlClass::Wide(STATUSCLASSNAMEW),
         "",
-        0,
         WS_CHILD,
         IDC_MAIN_STATUSBAR,
         ui_font,
-    );
+    ));
 
     MainControlHandles {
         peer_label,

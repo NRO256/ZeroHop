@@ -114,10 +114,7 @@ pub(crate) fn show_message_detail_dialog(
                 ui_font,
                 IDC_DLG_DETAIL_META,
                 &meta,
-                s(16),
-                s(12),
-                s(552),
-                meta_h,
+                (s(16), s(12), s(552), meta_h),
             );
             let hwnd_edit = create_edit(
                 dlg,
@@ -130,10 +127,7 @@ pub(crate) fn show_message_detail_dialog(
                     | (ES_MULTILINE as u32)
                     | (ES_AUTOVSCROLL as u32)
                     | (ES_READONLY as u32),
-                s(16),
-                edit_y,
-                s(552),
-                s(250),
+                (s(16), edit_y, s(552), s(250)),
             );
             unsafe {
                 SendMessageW(hwnd_edit, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
@@ -144,10 +138,7 @@ pub(crate) fn show_message_detail_dialog(
                 ui_font,
                 IDC_DLG_DETAIL_STATUS,
                 "Esc キーまたは「閉じる」で会話一覧の選択行へ戻ります。",
-                s(16),
-                status_y,
-                s(552),
-                s(20),
+                (s(16), status_y, s(552), s(20)),
             );
             let _btn_copy = create_button(
                 dlg,
@@ -156,10 +147,7 @@ pub(crate) fn show_message_detail_dialog(
                 IDC_DLG_DETAIL_COPY,
                 "本文をコピー(&C)",
                 false,
-                s(16),
-                btn_y,
-                s(146),
-                s(30),
+                (s(16), btn_y, s(146), s(30)),
             );
             let btn_retry = create_button(
                 dlg,
@@ -168,10 +156,7 @@ pub(crate) fn show_message_detail_dialog(
                 IDC_DLG_DETAIL_RETRY,
                 "再送(&R)",
                 false,
-                s(174),
-                btn_y,
-                s(104),
-                s(30),
+                (s(174), btn_y, s(104), s(30)),
             );
             if !can_retry {
                 unsafe {
@@ -185,10 +170,7 @@ pub(crate) fn show_message_detail_dialog(
                 IDCANCEL as usize,
                 "閉じる(&X)",
                 true,
-                s(458),
-                btn_y,
-                s(110),
-                s(30),
+                (s(458), btn_y, s(110), s(30)),
             );
             (
                 DetailHandler {

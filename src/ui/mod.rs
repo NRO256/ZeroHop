@@ -207,34 +207,92 @@ pub(crate) fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn make_child_control(
-    parent: HWND,
-    hinst: HANDLE,
-    class_w: *const u16,
-    text: &str,
-    ex_style: u32,
-    style: u32,
-    id: usize,
-    font: HFONT,
-) -> HWND {
-    let txt_w = to_wide(text);
+pub(crate) enum ControlClass<'a> {
+    Str(&'a str),
+    Wide(*const u16),
+}
+
+pub(crate) struct ChildControlSpec<'a> {
+    pub parent: HWND,
+    pub hinst: HANDLE,
+    pub class: ControlClass<'a>,
+    pub text: &'a str,
+    pub ex_style: u32,
+    pub style: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub id: usize,
+    pub font: HFONT,
+}
+
+impl<'a> ChildControlSpec<'a> {
+    pub(crate) fn new(
+        parent: HWND,
+        hinst: HANDLE,
+        class: ControlClass<'a>,
+        text: &'a str,
+        style: u32,
+        id: usize,
+        font: HFONT,
+    ) -> Self {
+        Self {
+            parent,
+            hinst,
+            class,
+            text,
+            ex_style: 0,
+            style,
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 24,
+            id,
+            font,
+        }
+    }
+
+    pub(crate) fn with_ex_style(mut self, ex_style: u32) -> Self {
+        self.ex_style = ex_style;
+        self
+    }
+
+    pub(crate) fn with_bounds(mut self, (x, y, w, h): (i32, i32, i32, i32)) -> Self {
+        self.x = x;
+        self.y = y;
+        self.w = w;
+        self.h = h;
+        self
+    }
+}
+
+pub(crate) fn create_child_control(spec: &ChildControlSpec<'_>) -> HWND {
+    let cls_buf = match spec.class {
+        ControlClass::Str(s) => Some(to_wide(s)),
+        ControlClass::Wide(_) => None,
+    };
+    let cls_ptr = match spec.class {
+        ControlClass::Str(_) => cls_buf.as_ref().map_or(null(), |v| v.as_ptr()),
+        ControlClass::Wide(p) => p,
+    };
+    let txt_w = to_wide(spec.text);
     unsafe {
         let hwnd = CreateWindowExW(
-            ex_style,
-            class_w,
+            spec.ex_style,
+            cls_ptr,
             txt_w.as_ptr(),
-            style,
-            0,
-            0,
-            100,
-            24,
-            parent,
-            id as _,
-            hinst,
+            spec.style,
+            spec.x,
+            spec.y,
+            spec.w,
+            spec.h,
+            spec.parent,
+            spec.id as _,
+            spec.hinst,
             null_mut(),
         );
-        SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
+        SendMessageW(hwnd, WM_SETFONT, spec.font as usize, 1);
         hwnd
     }
 }

@@ -33,9 +33,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MB_DEFBUTTON2, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, MessageBoxW,
     PostQuitMessage, RegisterClassExW, SW_SHOW, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_KEYDOWN, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    WM_DESTROY, WM_KEYDOWN, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -281,41 +281,28 @@ fn run_modal_dialog<H: ModalHandler>(
     env.handler.into_inner()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn create_static(
     parent: HWND,
     hinst: HANDLE,
     font: HFONT,
     id: usize,
     text: &str,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    bounds: (i32, i32, i32, i32),
 ) -> HWND {
-    let cls = to_wide("STATIC");
-    let txt = to_wide(text);
-    unsafe {
-        let hwnd = CreateWindowExW(
-            0,
-            cls.as_ptr(),
-            txt.as_ptr(),
-            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-            x,
-            y,
-            w,
-            h,
+    super::create_child_control(
+        &super::ChildControlSpec::new(
             parent,
-            id as _,
             hinst,
-            null_mut(),
-        );
-        SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
-        hwnd
-    }
+            super::ControlClass::Str("STATIC"),
+            text,
+            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+            id,
+            font,
+        )
+        .with_bounds(bounds),
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn create_edit(
     parent: HWND,
     hinst: HANDLE,
@@ -323,34 +310,23 @@ fn create_edit(
     id: usize,
     text: &str,
     style: u32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    bounds: (i32, i32, i32, i32),
 ) -> HWND {
-    let cls = to_wide("EDIT");
-    let txt = to_wide(text);
-    unsafe {
-        let hwnd = CreateWindowExW(
-            WS_EX_CLIENTEDGE,
-            cls.as_ptr(),
-            txt.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
-            x,
-            y,
-            w,
-            h,
+    super::create_child_control(
+        &super::ChildControlSpec::new(
             parent,
-            id as _,
             hinst,
-            null_mut(),
-        );
-        SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
-        hwnd
-    }
+            super::ControlClass::Str("EDIT"),
+            text,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
+            id,
+            font,
+        )
+        .with_ex_style(WS_EX_CLIENTEDGE)
+        .with_bounds(bounds),
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn create_button(
     parent: HWND,
     hinst: HANDLE,
@@ -358,39 +334,27 @@ fn create_button(
     id: usize,
     text: &str,
     is_default: bool,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    bounds: (i32, i32, i32, i32),
 ) -> HWND {
-    let cls = to_wide("BUTTON");
-    let txt = to_wide(text);
     let bs = if is_default {
         BS_DEFPUSHBUTTON as u32
     } else {
         BS_PUSHBUTTON as u32
     };
-    unsafe {
-        let hwnd = CreateWindowExW(
-            0,
-            cls.as_ptr(),
-            txt.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | bs,
-            x,
-            y,
-            w,
-            h,
+    super::create_child_control(
+        &super::ChildControlSpec::new(
             parent,
-            id as _,
             hinst,
-            null_mut(),
-        );
-        SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
-        hwnd
-    }
+            super::ControlClass::Str("BUTTON"),
+            text,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | bs,
+            id,
+            font,
+        )
+        .with_bounds(bounds),
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn create_checkbox(
     parent: HWND,
     hinst: HANDLE,
@@ -398,37 +362,29 @@ fn create_checkbox(
     id: usize,
     text: &str,
     checked: bool,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    bounds: (i32, i32, i32, i32),
 ) -> HWND {
-    let cls = to_wide("BUTTON");
-    let txt_w = to_wide(text);
-    unsafe {
-        let hwnd = CreateWindowExW(
-            0,
-            cls.as_ptr(),
-            txt_w.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
-            x,
-            y,
-            w,
-            h,
+    let hwnd = super::create_child_control(
+        &super::ChildControlSpec::new(
             parent,
-            id as _,
             hinst,
-            null_mut(),
-        );
-        SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
+            super::ControlClass::Str("BUTTON"),
+            text,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
+            id,
+            font,
+        )
+        .with_bounds(bounds),
+    );
+    unsafe {
         SendMessageW(
             hwnd,
             BM_SETCHECK,
             if checked { BST_CHECKED } else { BST_UNCHECKED } as usize,
             0,
         );
-        hwnd
     }
+    hwnd
 }
 
 fn is_checked(hwnd: HWND) -> bool {
@@ -478,7 +434,7 @@ pub(crate) fn confirm_logout_or_exit(parent: HWND, is_exit: bool, dpi: u32) -> b
 
     let res = run_modal_dialog(parent, title, 470, 175, dpi, |dlg, hinst, ui_font, _| {
         let s = |v| scale_dpi(v, dpi);
-        let _lbl = create_static(dlg, hinst, ui_font, 0, body, s(16), s(16), s(424), s(56));
+        let _lbl = create_static(dlg, hinst, ui_font, 0, body, (s(16), s(16), s(424), s(56)));
         let _btn_ok = create_button(
             dlg,
             hinst,
@@ -486,10 +442,7 @@ pub(crate) fn confirm_logout_or_exit(parent: HWND, is_exit: bool, dpi: u32) -> b
             IDOK as usize,
             ok_label,
             false,
-            s(128),
-            s(88),
-            s(188),
-            s(30),
+            (s(128), s(88), s(188), s(30)),
         );
         let btn_cancel = create_button(
             dlg,
@@ -498,10 +451,7 @@ pub(crate) fn confirm_logout_or_exit(parent: HWND, is_exit: bool, dpi: u32) -> b
             IDCANCEL as usize,
             "キャンセル(&N)",
             true,
-            s(326),
-            s(88),
-            s(114),
-            s(30),
+            (s(326), s(88), s(114), s(30)),
         );
         (ConfirmHandler { confirmed: false }, btn_cancel)
     });
@@ -523,10 +473,7 @@ pub(crate) fn confirm_delete_message(parent: HWND, dpi: u32) -> bool {
                 ui_font,
                 0,
                 "このメッセージを削除しますか？\r\n自分の画面と通信相手の画面で「メッセージは削除されました」に置き換わります。",
-                s(16),
-                s(16),
-                s(394),
-                s(52),
+                (s(16), s(16), s(394), s(52)),
             );
             let _btn_ok = create_button(
                 dlg,
@@ -535,10 +482,7 @@ pub(crate) fn confirm_delete_message(parent: HWND, dpi: u32) -> bool {
                 IDOK as usize,
                 "削除する(&D)",
                 false,
-                s(154),
-                s(80),
-                s(132),
-                s(30),
+                (s(154), s(80), s(132), s(30)),
             );
             let btn_cancel = create_button(
                 dlg,
@@ -547,10 +491,7 @@ pub(crate) fn confirm_delete_message(parent: HWND, dpi: u32) -> bool {
                 IDCANCEL as usize,
                 "キャンセル(&N)",
                 true,
-                s(296),
-                s(80),
-                s(114),
-                s(30),
+                (s(296), s(80), s(114), s(30)),
             );
             (ConfirmHandler { confirmed: false }, btn_cancel)
         },
@@ -594,28 +535,28 @@ impl ModalHandler for ReadOnlyInfoHandler {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn show_readonly_info_modal(
-    parent: HWND,
-    title: &str,
-    text: &str,
+struct ReadonlyInfoDialogArgs<'a> {
+    title: &'a str,
+    text: &'a str,
     allow_copy: bool,
     use_mono: bool,
     width_96: i32,
     height_96: i32,
     dpi: u32,
-) {
-    let text_owned = text.to_string();
-    let text_crlf = Zeroizing::new(normalize_crlf(text));
+}
+
+fn show_readonly_info_modal(parent: HWND, args: ReadonlyInfoDialogArgs<'_>) {
+    let text_owned = args.text.to_string();
+    let text_crlf = Zeroizing::new(normalize_crlf(args.text));
     let _ = run_modal_dialog(
         parent,
-        title,
-        width_96,
-        height_96,
-        dpi,
+        args.title,
+        args.width_96,
+        args.height_96,
+        args.dpi,
         |dlg, hinst, ui_font, mono_font| {
-            let s = |v| scale_dpi(v, dpi);
-            let body_font = if use_mono { mono_font } else { ui_font };
+            let s = |v| scale_dpi(v, args.dpi);
+            let body_font = if args.use_mono { mono_font } else { ui_font };
             let hwnd_edit = create_edit(
                 dlg,
                 hinst,
@@ -627,10 +568,7 @@ fn show_readonly_info_modal(
                     | (ES_MULTILINE as u32)
                     | (ES_AUTOVSCROLL as u32)
                     | (ES_READONLY as u32),
-                s(16),
-                s(16),
-                s(width_96 - 48),
-                s(height_96 - 118),
+                (s(16), s(16), s(args.width_96 - 48), s(args.height_96 - 118)),
             );
             unsafe {
                 SendMessageW(hwnd_edit, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
@@ -641,12 +579,9 @@ fn show_readonly_info_modal(
                 ui_font,
                 IDC_DLG_INFO_STATUS,
                 "",
-                s(16),
-                s(height_96 - 96),
-                s(width_96 - 290),
-                s(22),
+                (s(16), s(args.height_96 - 96), s(args.width_96 - 290), s(22)),
             );
-            if allow_copy {
+            if args.allow_copy {
                 let _btn_copy = create_button(
                     dlg,
                     hinst,
@@ -654,10 +589,7 @@ fn show_readonly_info_modal(
                     IDC_DLG_INFO_COPY,
                     "情報をコピー(&C)",
                     false,
-                    s(16),
-                    s(height_96 - 72),
-                    s(146),
-                    s(30),
+                    (s(16), s(args.height_96 - 72), s(146), s(30)),
                 );
             }
             let _btn_close = create_button(
@@ -667,16 +599,18 @@ fn show_readonly_info_modal(
                 IDCANCEL as usize,
                 "閉じる(&X)",
                 true,
-                s(width_96 - 142),
-                s(height_96 - 72),
-                s(110),
-                s(30),
+                (
+                    s(args.width_96 - 142),
+                    s(args.height_96 - 72),
+                    s(110),
+                    s(30),
+                ),
             );
             (
                 ReadOnlyInfoHandler {
                     text: text_owned,
                     hwnd_status,
-                    allow_copy,
+                    allow_copy: args.allow_copy,
                 },
                 hwnd_edit,
             )
@@ -687,13 +621,15 @@ fn show_readonly_info_modal(
 pub(crate) fn show_connection_info_dialog(parent: HWND, info_text: &str, dpi: u32) {
     show_readonly_info_modal(
         parent,
-        "ルーム確認コード・通信情報 - ZeroHop",
-        info_text,
-        true,
-        true,
-        580,
-        400,
-        dpi,
+        ReadonlyInfoDialogArgs {
+            title: "ルーム確認コード・通信情報 - ZeroHop",
+            text: info_text,
+            allow_copy: true,
+            use_mono: true,
+            width_96: 580,
+            height_96: 400,
+            dpi,
+        },
     );
 }
 
@@ -728,13 +664,15 @@ pub(crate) fn show_shortcuts_dialog(parent: HWND, dpi: u32) {
   Ctrl + A（入力欄）   : 入力テキストを全選択";
     show_readonly_info_modal(
         parent,
-        "キーボードショートカット一覧 - ZeroHop",
-        text,
-        false,
-        true,
-        640,
-        460,
-        dpi,
+        ReadonlyInfoDialogArgs {
+            title: "キーボードショートカット一覧 - ZeroHop",
+            text,
+            allow_copy: false,
+            use_mono: true,
+            width_96: 640,
+            height_96: 460,
+            dpi,
+        },
     );
 }
 
@@ -756,13 +694,15 @@ pub(crate) fn show_about_dialog(parent: HWND, dpi: u32) {
     );
     show_readonly_info_modal(
         parent,
-        "バージョン情報 - ZeroHop",
-        &text,
-        false,
-        false,
-        590,
-        420,
-        dpi,
+        ReadonlyInfoDialogArgs {
+            title: "バージョン情報 - ZeroHop",
+            text: &text,
+            allow_copy: false,
+            use_mono: false,
+            width_96: 590,
+            height_96: 420,
+            dpi,
+        },
     );
 }
 

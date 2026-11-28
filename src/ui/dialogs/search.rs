@@ -178,10 +178,7 @@ pub(crate) fn show_search_dialog(
                 ui_font,
                 0,
                 "検索キーワード(&K):",
-                s(16),
-                s(14),
-                s(572),
-                s(20),
+                (s(16), s(14), s(572), s(20)),
             );
             let hwnd_query = create_edit(
                 dlg,
@@ -190,10 +187,7 @@ pub(crate) fn show_search_dialog(
                 IDC_DLG_SEARCH_QUERY,
                 &initial_q,
                 ES_AUTOHSCROLL as u32,
-                s(16),
-                s(38),
-                s(460),
-                s(26),
+                (s(16), s(38), s(460), s(26)),
             );
             set_cue_banner(hwnd_query, "キーワード（送信者名または本文）");
 
@@ -204,10 +198,7 @@ pub(crate) fn show_search_dialog(
                 IDC_DLG_SEARCH_RUN,
                 "検索(&S)",
                 true,
-                s(486),
-                s(36),
-                s(102),
-                s(30),
+                (s(486), s(36), s(102), s(30)),
             );
 
             let hwnd_current_only = create_checkbox(
@@ -217,10 +208,7 @@ pub(crate) fn show_search_dialog(
                 IDC_DLG_SEARCH_CURRENT_ONLY,
                 "現在表示中の会話のみ検索(&T)",
                 false,
-                s(16),
-                s(72),
-                s(572),
-                s(22),
+                (s(16), s(72), s(572), s(22)),
             );
 
             let lb_cls = to_wide("LISTBOX");
@@ -255,10 +243,7 @@ pub(crate) fn show_search_dialog(
                 ui_font,
                 IDC_DLG_SEARCH_STATUS,
                 "キーワードを入力して「検索」を押してください。",
-                s(16),
-                s(320),
-                s(572),
-                s(20),
+                (s(16), s(320), s(572), s(20)),
             );
 
             let _btn_jump = create_button(
@@ -268,10 +253,7 @@ pub(crate) fn show_search_dialog(
                 IDC_DLG_SEARCH_JUMP,
                 "選択位置へ移動(&J)",
                 false,
-                s(340),
-                s(348),
-                s(140),
-                s(30),
+                (s(340), s(348), s(140), s(30)),
             );
             let _btn_close = create_button(
                 dlg,
@@ -280,10 +262,7 @@ pub(crate) fn show_search_dialog(
                 IDCANCEL as usize,
                 "閉じる(&C)",
                 false,
-                s(488),
-                s(348),
-                s(100),
-                s(30),
+                (s(488), s(348), s(100), s(30)),
             );
 
             let mut handler = SearchHandler {

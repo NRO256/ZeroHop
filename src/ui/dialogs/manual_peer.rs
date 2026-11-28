@@ -81,10 +81,7 @@ pub(crate) fn show_add_manual_peer_dialog(
                 ui_font,
                 0,
                 "相手のIPアドレス(&I):",
-                s(16),
-                s(14),
-                s(380),
-                s(20),
+                (s(16), s(14), s(380), s(20)),
             );
             let hwnd_ip = create_edit(
                 dlg,
@@ -93,10 +90,7 @@ pub(crate) fn show_add_manual_peer_dialog(
                 IDC_DLG_PEER_IP,
                 "",
                 ES_AUTOHSCROLL as u32,
-                s(16),
-                s(36),
-                s(380),
-                s(26),
+                (s(16), s(36), s(380), s(26)),
             );
             set_cue_banner(hwnd_ip, "例: 192.168.1.50 または 127.0.0.1");
 
@@ -106,10 +100,7 @@ pub(crate) fn show_add_manual_peer_dialog(
                 ui_font,
                 0,
                 "相手のTCP待受ポート番号(&P):",
-                s(16),
-                s(72),
-                s(380),
-                s(20),
+                (s(16), s(72), s(380), s(20)),
             );
             let hwnd_port = create_edit(
                 dlg,
@@ -118,10 +109,7 @@ pub(crate) fn show_add_manual_peer_dialog(
                 IDC_DLG_PEER_PORT,
                 &port_default,
                 (ES_AUTOHSCROLL as u32) | (ES_NUMBER as u32),
-                s(16),
-                s(94),
-                s(140),
-                s(26),
+                (s(16), s(94), s(140), s(26)),
             );
             let hwnd_err = create_static(
                 dlg,
@@ -129,10 +117,7 @@ pub(crate) fn show_add_manual_peer_dialog(
                 ui_font,
                 IDC_DLG_PEER_ERR,
                 "",
-                s(16),
-                s(126),
-                s(380),
-                s(20),
+                (s(16), s(126), s(380), s(20)),
             );
             let _btn_ok = create_button(
                 dlg,
@@ -141,10 +126,7 @@ pub(crate) fn show_add_manual_peer_dialog(
                 IDOK as usize,
                 "接続して追加(&A)",
                 true,
-                s(160),
-                s(150),
-                s(132),
-                s(30),
+                (s(160), s(150), s(132), s(30)),
             );
             let _btn_cancel = create_button(
                 dlg,
@@ -153,10 +135,7 @@ pub(crate) fn show_add_manual_peer_dialog(
                 IDCANCEL as usize,
                 "キャンセル",
                 false,
-                s(302),
-                s(150),
-                s(94),
-                s(30),
+                (s(302), s(150), s(94), s(30)),
             );
             (
                 ManualPeerHandler {

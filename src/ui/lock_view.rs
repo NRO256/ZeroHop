@@ -17,8 +17,9 @@ use super::a11y::{focus_control, safe_disable_window, set_cue_banner};
 use super::state_helpers::{UiHandles, with_ui_and_state_mut};
 use super::theme::scale_dpi;
 use super::{
-    IDC_LOCK_GUIDE, IDC_LOCK_LOGOUT_BTN, IDC_LOCK_PASS_EDIT, IDC_LOCK_PASS_LABEL, IDC_LOCK_STATUS,
-    IDC_LOCK_TITLE, IDC_LOCK_UNLOCK_BTN, make_child_control, read_window_text_zeroizing, to_wide,
+    ChildControlSpec, ControlClass, IDC_LOCK_GUIDE, IDC_LOCK_LOGOUT_BTN, IDC_LOCK_PASS_EDIT,
+    IDC_LOCK_PASS_LABEL, IDC_LOCK_STATUS, IDC_LOCK_TITLE, IDC_LOCK_UNLOCK_BTN,
+    create_child_control, read_window_text_zeroizing, to_wide,
 };
 
 pub(crate) struct LockControlHandles {
@@ -37,86 +38,79 @@ pub(crate) fn create_lock_controls(
     ui_font: HFONT,
     title_font: HFONT,
 ) -> LockControlHandles {
-    let static_w = to_wide("STATIC");
-    let edit_w = to_wide("EDIT");
-    let button_w = to_wide("BUTTON");
     let static_style = WS_CHILD | SS_LEFT | SS_NOPREFIX;
 
-    let title = make_child_control(
+    let title = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        static_w.as_ptr(),
+        ControlClass::Str("STATIC"),
         "画面ロック中 - ZeroHop",
-        0,
         static_style,
         IDC_LOCK_TITLE,
         title_font,
-    );
-    let guide = make_child_control(
+    ));
+    let guide = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        static_w.as_ptr(),
+        ControlClass::Str("STATIC"),
         "会話内容と接続先一覧を非表示にしています。ルームパスワードを再入力してロックを解除してください。",
-        0,
         static_style,
         IDC_LOCK_GUIDE,
         ui_font,
-    );
-    let pass_label = make_child_control(
+    ));
+    let pass_label = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        static_w.as_ptr(),
+        ControlClass::Str("STATIC"),
         "パスワード(&P):",
-        0,
         static_style,
         IDC_LOCK_PASS_LABEL,
         ui_font,
-    );
-    let pass_edit = make_child_control(
-        hwnd_parent,
-        hinst,
-        edit_w.as_ptr(),
-        "",
-        WS_EX_CLIENTEDGE,
-        WS_CHILD | WS_TABSTOP | (ES_AUTOHSCROLL as u32) | (ES_PASSWORD as u32),
-        IDC_LOCK_PASS_EDIT,
-        ui_font,
+    ));
+    let pass_edit = create_child_control(
+        &ChildControlSpec::new(
+            hwnd_parent,
+            hinst,
+            ControlClass::Str("EDIT"),
+            "",
+            WS_CHILD | WS_TABSTOP | (ES_AUTOHSCROLL as u32) | (ES_PASSWORD as u32),
+            IDC_LOCK_PASS_EDIT,
+            ui_font,
+        )
+        .with_ex_style(WS_EX_CLIENTEDGE),
     );
     unsafe {
         SendMessageW(pass_edit, EM_SETLIMITTEXT, 256, 0);
     }
     set_cue_banner(pass_edit, "ログイン時のパスワードを入力");
 
-    let unlock_btn = make_child_control(
+    let unlock_btn = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        button_w.as_ptr(),
+        ControlClass::Str("BUTTON"),
         "ロック解除(&U)",
-        0,
         WS_CHILD | WS_TABSTOP | (BS_DEFPUSHBUTTON as u32),
         IDC_LOCK_UNLOCK_BTN,
         ui_font,
-    );
-    let logout_btn = make_child_control(
+    ));
+    let logout_btn = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        button_w.as_ptr(),
+        ControlClass::Str("BUTTON"),
         "ログアウトして全消去(&L)",
-        0,
         WS_CHILD | WS_TABSTOP | (BS_PUSHBUTTON as u32),
         IDC_LOCK_LOGOUT_BTN,
         ui_font,
-    );
-    let status = make_child_control(
+    ));
+    let status = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        static_w.as_ptr(),
+        ControlClass::Str("STATIC"),
         "",
-        0,
         static_style,
         IDC_LOCK_STATUS,
         ui_font,
-    );
+    ));
 
     LockControlHandles {
         title,

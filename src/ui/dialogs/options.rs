@@ -202,10 +202,7 @@ pub(crate) fn show_options_dialog(
                 ui_font,
                 0,
                 "使用ネットワークアダプタ (NIC)(&N):",
-                s(16),
-                s(14),
-                s(452),
-                s(20),
+                (s(16), s(14), s(452), s(20)),
             );
             let cb_cls = to_wide("COMBOBOX");
             let hwnd_nic = unsafe {
@@ -255,10 +252,7 @@ pub(crate) fn show_options_dialog(
                 ui_font,
                 0,
                 "UDP 検出ポート(&U):",
-                s(16),
-                s(74),
-                s(210),
-                s(20),
+                (s(16), s(74), s(210), s(20)),
             );
             let hwnd_udp = create_edit(
                 dlg,
@@ -267,10 +261,7 @@ pub(crate) fn show_options_dialog(
                 IDC_DLG_OPT_UDP,
                 &cfg_clone.udp_port.to_string(),
                 (ES_AUTOHSCROLL as u32) | (ES_NUMBER as u32),
-                s(16),
-                s(96),
-                s(160),
-                s(26),
+                (s(16), s(96), s(160), s(26)),
             );
 
             let _lbl_tcp = create_static(
@@ -279,10 +270,7 @@ pub(crate) fn show_options_dialog(
                 ui_font,
                 0,
                 "TCP 通信ポート(&T):",
-                s(240),
-                s(74),
-                s(210),
-                s(20),
+                (s(240), s(74), s(210), s(20)),
             );
             let hwnd_tcp = create_edit(
                 dlg,
@@ -291,10 +279,7 @@ pub(crate) fn show_options_dialog(
                 IDC_DLG_OPT_TCP,
                 &cfg_clone.tcp_port.to_string(),
                 (ES_AUTOHSCROLL as u32) | (ES_NUMBER as u32),
-                s(240),
-                s(96),
-                s(160),
-                s(26),
+                (s(240), s(96), s(160), s(26)),
             );
 
             let _lbl_mem = create_static(
@@ -303,10 +288,7 @@ pub(crate) fn show_options_dialog(
                 ui_font,
                 0,
                 "会話メモリ上限 (4〜32 MiB)(&M):",
-                s(16),
-                s(134),
-                s(220),
-                s(20),
+                (s(16), s(134), s(220), s(20)),
             );
             let hwnd_mem = create_edit(
                 dlg,
@@ -315,10 +297,7 @@ pub(crate) fn show_options_dialog(
                 IDC_DLG_OPT_MEM,
                 &cfg_clone.max_memory_mb.to_string(),
                 (ES_AUTOHSCROLL as u32) | (ES_NUMBER as u32),
-                s(16),
-                s(156),
-                s(120),
-                s(26),
+                (s(16), s(156), s(120), s(26)),
             );
 
             let _lbl_away = create_static(
@@ -327,10 +306,7 @@ pub(crate) fn show_options_dialog(
                 ui_font,
                 0,
                 "自動離席 (分, 0で無効)(&A):",
-                s(240),
-                s(134),
-                s(240),
-                s(20),
+                (s(240), s(134), s(240), s(20)),
             );
             let hwnd_away = create_edit(
                 dlg,
@@ -339,10 +315,7 @@ pub(crate) fn show_options_dialog(
                 IDC_DLG_OPT_AWAY,
                 &cfg_clone.auto_away_minutes.to_string(),
                 (ES_AUTOHSCROLL as u32) | (ES_NUMBER as u32),
-                s(240),
-                s(156),
-                s(120),
-                s(26),
+                (s(240), s(156), s(120), s(26)),
             );
 
             let _lbl_lock_logout = create_static(
@@ -351,10 +324,7 @@ pub(crate) fn show_options_dialog(
                 ui_font,
                 0,
                 "ロック中自動ログアウト (分, 0で無効)(&L):",
-                s(16),
-                s(192),
-                s(280),
-                s(20),
+                (s(16), s(192), s(280), s(20)),
             );
             let hwnd_lock_logout = create_edit(
                 dlg,
@@ -363,10 +333,7 @@ pub(crate) fn show_options_dialog(
                 IDC_DLG_OPT_LOCK_LOGOUT,
                 &cfg_clone.auto_logout_on_lock_minutes.to_string(),
                 (ES_AUTOHSCROLL as u32) | (ES_NUMBER as u32),
-                s(16),
-                s(214),
-                s(120),
-                s(26),
+                (s(16), s(214), s(120), s(26)),
             );
 
             let hwnd_sound_master = create_checkbox(
@@ -376,10 +343,7 @@ pub(crate) fn show_options_dialog(
                 IDC_DLG_OPT_SOUND_MASTER,
                 "効果音・通知音を有効にする(&S)",
                 cfg_clone.sound_enabled,
-                s(16),
-                s(252),
-                s(468),
-                s(22),
+                (s(16), s(252), s(468), s(22)),
             );
             let hwnd_sound_login = create_checkbox(
                 dlg,
@@ -388,10 +352,7 @@ pub(crate) fn show_options_dialog(
                 IDC_DLG_OPT_SOUND_LOGIN,
                 "ログイン・ログアウト／終了音を鳴らす",
                 cfg_clone.sound_on_login_logout,
-                s(34),
-                s(278),
-                s(450),
-                s(22),
+                (s(34), s(278), s(450), s(22)),
             );
             let hwnd_sound_peer = create_checkbox(
                 dlg,
@@ -400,10 +361,7 @@ pub(crate) fn show_options_dialog(
                 IDC_DLG_OPT_SOUND_PEER,
                 "他ピアの参加・退出音を鳴らす",
                 cfg_clone.sound_on_peer_presence,
-                s(34),
-                s(304),
-                s(450),
-                s(22),
+                (s(34), s(304), s(450), s(22)),
             );
             let hwnd_sound_msg = create_checkbox(
                 dlg,
@@ -412,10 +370,7 @@ pub(crate) fn show_options_dialog(
                 IDC_DLG_OPT_SOUND_MSG,
                 "新着メッセージ通知音を鳴らす",
                 cfg_clone.sound_on_message,
-                s(34),
-                s(330),
-                s(450),
-                s(22),
+                (s(34), s(330), s(450), s(22)),
             );
             let hwnd_send_enter = create_checkbox(
                 dlg,
@@ -424,10 +379,7 @@ pub(crate) fn show_options_dialog(
                 IDC_DLG_OPT_SEND_ENTER,
                 "Enterキーで送信する (Shift+Enterで改行)(&E)",
                 cfg_clone.send_on_enter,
-                s(16),
-                s(360),
-                s(468),
-                s(22),
+                (s(16), s(360), s(468), s(22)),
             );
             let hwnd_hide_preview = create_checkbox(
                 dlg,
@@ -436,10 +388,7 @@ pub(crate) fn show_options_dialog(
                 IDC_DLG_OPT_HIDE_PREVIEW,
                 "新着通知で送信者・本文プレビューを隠す(&P)",
                 cfg_clone.hide_notification_preview,
-                s(16),
-                s(386),
-                s(468),
-                s(22),
+                (s(16), s(386), s(468), s(22)),
             );
             let hwnd_uia_announce = create_checkbox(
                 dlg,
@@ -448,10 +397,7 @@ pub(crate) fn show_options_dialog(
                 IDC_DLG_OPT_UIA_ANNOUNCE,
                 "新着メッセージをスクリーンリーダーで自動読み上げ(&R)",
                 cfg_clone.uia_announce_incoming,
-                s(16),
-                s(412),
-                s(468),
-                s(22),
+                (s(16), s(412), s(468), s(22)),
             );
 
             let _lbl_note = create_static(
@@ -460,10 +406,7 @@ pub(crate) fn show_options_dialog(
                 ui_font,
                 0,
                 persist_note,
-                s(16),
-                s(446),
-                s(472),
-                s(34),
+                (s(16), s(446), s(472), s(34)),
             );
             let hwnd_err = create_static(
                 dlg,
@@ -471,10 +414,7 @@ pub(crate) fn show_options_dialog(
                 ui_font,
                 IDC_DLG_OPT_ERR,
                 "",
-                s(16),
-                s(486),
-                s(472),
-                s(20),
+                (s(16), s(486), s(472), s(20)),
             );
 
             let _btn_ok = create_button(
@@ -484,10 +424,7 @@ pub(crate) fn show_options_dialog(
                 IDOK as usize,
                 "保存(&O)",
                 true,
-                s(278),
-                s(520),
-                s(100),
-                s(30),
+                (s(278), s(520), s(100), s(30)),
             );
             let _btn_cancel = create_button(
                 dlg,
@@ -496,10 +433,7 @@ pub(crate) fn show_options_dialog(
                 IDCANCEL as usize,
                 "キャンセル",
                 false,
-                s(388),
-                s(520),
-                s(100),
-                s(30),
+                (s(388), s(520), s(100), s(30)),
             );
 
             (

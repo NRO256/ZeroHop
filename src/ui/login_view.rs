@@ -1,6 +1,6 @@
 //! 起動画面・ログアウト後ログインフォーム。
 
-use std::ptr::{null, null_mut};
+use std::ptr::null;
 
 use windows_sys::Win32::Foundation::{HANDLE, HWND};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
@@ -10,9 +10,9 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW,
-    ES_AUTOHSCROLL, ES_PASSWORD, MoveWindow, SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW,
-    ShowWindow, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, ES_AUTOHSCROLL,
+    ES_PASSWORD, MoveWindow, SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
 };
 
 use zerohop::app::state::{AppStateKind, UiCommand};
@@ -25,51 +25,13 @@ use super::a11y::{focus_control, safe_disable_window, set_cue_banner};
 use super::state_helpers::{UiHandles, with_ui, with_ui_and_state_mut};
 use super::theme::scale_dpi;
 use super::{
-    IDC_LOGIN_CANCEL, IDC_LOGIN_NAME_EDIT, IDC_LOGIN_NAME_LABEL, IDC_LOGIN_OPTIONS,
-    IDC_LOGIN_PASS_EDIT, IDC_LOGIN_PASS_GUIDE, IDC_LOGIN_PASS_LABEL, IDC_LOGIN_SHOW_PASS,
-    IDC_LOGIN_STATUS, IDC_LOGIN_SUBMIT, IDC_LOGIN_SUBTITLE, IDC_LOGIN_TITLE, read_window_text,
-    read_window_text_zeroizing, to_wide,
+    ChildControlSpec, ControlClass, IDC_LOGIN_CANCEL, IDC_LOGIN_NAME_EDIT, IDC_LOGIN_NAME_LABEL,
+    IDC_LOGIN_OPTIONS, IDC_LOGIN_PASS_EDIT, IDC_LOGIN_PASS_GUIDE, IDC_LOGIN_PASS_LABEL,
+    IDC_LOGIN_SHOW_PASS, IDC_LOGIN_STATUS, IDC_LOGIN_SUBMIT, IDC_LOGIN_SUBTITLE, IDC_LOGIN_TITLE,
+    create_child_control, read_window_text, read_window_text_zeroizing, to_wide,
 };
 
 const PASSWORD_MASK_CHAR: usize = 0x25CF; // ●
-
-#[allow(clippy::too_many_arguments)]
-fn make_ctrl(
-    parent: HWND,
-    hinst: HANDLE,
-    class: &str,
-    text: &str,
-    ex_style: u32,
-    style: u32,
-    id: usize,
-    font: HFONT,
-) -> HWND {
-    let cls_w = to_wide(class);
-    let txt_w = to_wide(text);
-    unsafe {
-        let hwnd = CreateWindowExW(
-            ex_style,
-            cls_w.as_ptr(),
-            txt_w.as_ptr(),
-            style,
-            0,
-            0,
-            100,
-            24,
-            parent,
-            id as _,
-            hinst,
-            null_mut(),
-        );
-        SendMessageW(
-            hwnd,
-            windows_sys::Win32::UI::WindowsAndMessaging::WM_SETFONT,
-            font as usize,
-            1,
-        );
-        hwnd
-    }
-}
 
 pub(crate) fn create_login_controls(
     hwnd_parent: HWND,
@@ -80,139 +42,133 @@ pub(crate) fn create_login_controls(
     let static_style = WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX;
     let edit_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | (ES_AUTOHSCROLL as u32);
 
-    let title = make_ctrl(
+    let title = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        "STATIC",
+        ControlClass::Str("STATIC"),
         "ZeroHop",
-        0,
         static_style,
         IDC_LOGIN_TITLE,
         bold_font,
-    );
-    let subtitle = make_ctrl(
+    ));
+    let subtitle = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        "STATIC",
+        ControlClass::Str("STATIC"),
         "履歴をディスクに残さない暗号化 LAN メッセンジャー。表示名とルームパスワードを入力してログインしてください。",
-        0,
         static_style,
         IDC_LOGIN_SUBTITLE,
         ui_font,
-    );
-    let name_label = make_ctrl(
+    ));
+    let name_label = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        "STATIC",
+        ControlClass::Str("STATIC"),
         "表示名 (1〜32文字)(&N):",
-        0,
         static_style,
         IDC_LOGIN_NAME_LABEL,
         ui_font,
-    );
-    let name_edit = make_ctrl(
-        hwnd_parent,
-        hinst,
-        "EDIT",
-        "",
-        WS_EX_CLIENTEDGE,
-        edit_style,
-        IDC_LOGIN_NAME_EDIT,
-        ui_font,
+    ));
+    let name_edit = create_child_control(
+        &ChildControlSpec::new(
+            hwnd_parent,
+            hinst,
+            ControlClass::Str("EDIT"),
+            "",
+            edit_style,
+            IDC_LOGIN_NAME_EDIT,
+            ui_font,
+        )
+        .with_ex_style(WS_EX_CLIENTEDGE),
     );
     unsafe {
         SendMessageW(name_edit, EM_SETLIMITTEXT, MAX_DISPLAY_NAME_CHARS, 0);
     }
     set_cue_banner(name_edit, "例: 田中太郎");
 
-    let pass_label = make_ctrl(
+    let pass_label = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        "STATIC",
+        ControlClass::Str("STATIC"),
         "パスワード / ルーム共通鍵 (8文字以上)(&P):",
-        0,
         static_style,
         IDC_LOGIN_PASS_LABEL,
         ui_font,
-    );
-    let pass_edit = make_ctrl(
-        hwnd_parent,
-        hinst,
-        "EDIT",
-        "",
-        WS_EX_CLIENTEDGE,
-        edit_style | (ES_PASSWORD as u32),
-        IDC_LOGIN_PASS_EDIT,
-        ui_font,
+    ));
+    let pass_edit = create_child_control(
+        &ChildControlSpec::new(
+            hwnd_parent,
+            hinst,
+            ControlClass::Str("EDIT"),
+            "",
+            edit_style | (ES_PASSWORD as u32),
+            IDC_LOGIN_PASS_EDIT,
+            ui_font,
+        )
+        .with_ex_style(WS_EX_CLIENTEDGE),
     );
     unsafe {
         SendMessageW(pass_edit, EM_SETPASSWORDCHAR, PASSWORD_MASK_CHAR, 0);
     }
     set_cue_banner(pass_edit, "12文字以上・英数記号混在を推奨");
 
-    let pass_guide = make_ctrl(
+    let pass_guide = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        "STATIC",
+        ControlClass::Str("STATIC"),
         "入力文字数: 0文字（8文字以上必須 / 12文字以上・英数記号混在推奨）",
-        0,
         static_style,
         IDC_LOGIN_PASS_GUIDE,
         ui_font,
-    );
-    let show_pass = make_ctrl(
+    ));
+    let show_pass = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        "BUTTON",
+        ControlClass::Str("BUTTON"),
         "パスワードを表示(&S)",
-        0,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
         IDC_LOGIN_SHOW_PASS,
         ui_font,
-    );
-    let submit = make_ctrl(
+    ));
+    let submit = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        "BUTTON",
+        ControlClass::Str("BUTTON"),
         "ログイン(&L)",
-        0,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_DEFPUSHBUTTON as u32),
         IDC_LOGIN_SUBMIT,
         ui_font,
-    );
-    let cancel = make_ctrl(
+    ));
+    let cancel = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        "BUTTON",
+        ControlClass::Str("BUTTON"),
         "キャンセル(&C)",
-        0,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_PUSHBUTTON as u32),
         IDC_LOGIN_CANCEL,
         ui_font,
-    );
+    ));
     unsafe {
         EnableWindow(cancel, 0);
     }
-    let options = make_ctrl(
+    let options = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        "BUTTON",
+        ControlClass::Str("BUTTON"),
         "オプション設定(&O)...",
-        0,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_PUSHBUTTON as u32),
         IDC_LOGIN_OPTIONS,
         ui_font,
-    );
-    let status = make_ctrl(
+    ));
+    let status = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
-        "STATIC",
+        ControlClass::Str("STATIC"),
         "",
-        0,
         static_style,
         IDC_LOGIN_STATUS,
         ui_font,
-    );
+    ));
 
     LoginControlHandles {
         title,
