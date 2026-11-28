@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{ActiveSession, Coordinator, InternalMsg, allow_anomaly_for, emit_event};
+use super::{ActiveSession, Coordinator, InternalMsg, emit_event};
 use crate::app::state::AppEvent;
 use crate::crypto::replay::{
     DEFAULT_TIMESTAMP_WINDOW_SECS, ReplayCheckError, check_timestamp_window,
@@ -27,6 +27,18 @@ use crate::network::tcp_transport::{
 use crate::network::udp_discovery::normalize_ip;
 
 const MAX_PENDING_EARLY_DELETES: usize = 512;
+
+struct InboundChatArgs<'a> {
+    peer_ip: IpAddr,
+    message_id: &'a str,
+    sender_id: &'a str,
+    sender_name: &'a str,
+    is_broadcast: bool,
+    body: &'a str,
+    timestamp: i64,
+    reply_to: Option<ReplyReference>,
+    now_unix: i64,
+}
 
 fn record_pending_early_delete(
     map: &mut HashMap<(String, String), Instant>,
@@ -115,17 +127,17 @@ impl Coordinator {
                 seq,
                 advertised_ip,
             } => {
-                self.handle_inbound_hello(
-                    msg.peer_ip,
+                self.handle_inbound_hello(super::discovery::InboundHelloArgs {
+                    peer_ip: msg.peer_ip,
                     sender_id,
                     sender_name,
-                    *tcp_port,
-                    *status,
-                    *timestamp,
-                    *seq,
-                    *advertised_ip,
+                    tcp_port: *tcp_port,
+                    status: *status,
+                    timestamp: *timestamp,
+                    seq: *seq,
+                    advertised_ip: *advertised_ip,
                     now_unix,
-                );
+                });
             }
             TcpPayload::Chat {
                 message_id,
@@ -143,17 +155,17 @@ impl Coordinator {
                     reply_to_sender.as_deref(),
                     reply_to_preview.as_deref(),
                 );
-                self.handle_inbound_chat(
-                    msg.peer_ip,
+                self.handle_inbound_chat(InboundChatArgs {
+                    peer_ip: msg.peer_ip,
                     message_id,
                     sender_id,
                     sender_name,
-                    *is_broadcast,
+                    is_broadcast: *is_broadcast,
                     body,
-                    *timestamp,
-                    reply_ref,
+                    timestamp: *timestamp,
+                    reply_to: reply_ref,
                     now_unix,
-                );
+                });
             }
             TcpPayload::Ack {
                 message_id,
@@ -170,16 +182,16 @@ impl Coordinator {
                 sha256_hex,
                 timestamp,
             } => {
-                self.handle_inbound_file_offer(
-                    msg.peer_ip,
+                self.handle_inbound_file_offer(super::transfer::InboundFileOfferArgs {
+                    peer_ip: msg.peer_ip,
                     transfer_id,
                     sender_id,
                     filename,
-                    *file_size,
+                    file_size: *file_size,
                     sha256_hex,
-                    *timestamp,
+                    timestamp: *timestamp,
                     now_unix,
-                );
+                });
             }
             TcpPayload::FileResponse {
                 transfer_id,
@@ -188,12 +200,14 @@ impl Coordinator {
                 timestamp,
             } => {
                 self.handle_inbound_file_response(
-                    msg.peer_ip,
-                    transfer_id,
-                    sender_id,
-                    *accepted,
-                    *timestamp,
-                    now_unix,
+                    super::transfer::InboundFileResponseArgs {
+                        peer_ip: msg.peer_ip,
+                        transfer_id,
+                        sender_id,
+                        accepted: *accepted,
+                        timestamp: *timestamp,
+                        now_unix,
+                    },
                     internal_tx,
                 );
             }
@@ -228,19 +242,18 @@ impl Coordinator {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn handle_inbound_chat(
-        &mut self,
-        peer_ip: IpAddr,
-        message_id: &str,
-        sender_id: &str,
-        sender_name: &str,
-        is_broadcast: bool,
-        body: &str,
-        timestamp: i64,
-        reply_to: Option<ReplyReference>,
-        now_unix: i64,
-    ) {
+    fn handle_inbound_chat(&mut self, args: InboundChatArgs<'_>) {
+        let InboundChatArgs {
+            peer_ip,
+            message_id,
+            sender_id,
+            sender_name,
+            is_broadcast,
+            body,
+            timestamp,
+            reply_to,
+            now_unix,
+        } = args;
         let mut events = Vec::new();
         if let Some(active) = &mut self.active {
             if sender_id == active.ephemeral_peer_id
@@ -255,24 +268,20 @@ impl Coordinator {
                 return;
             }
 
-            match active
-                .replay
-                .check_and_record(sender_id, message_id, timestamp, now_unix)
-            {
+            match super::check_replay_or_report(
+                active,
+                super::ReplayCheckContext {
+                    peer_ip,
+                    sender_id,
+                    key: message_id,
+                    timestamp,
+                    now_unix,
+                },
+                &self.event_tx,
+                &self.wake_ui,
+            ) {
                 Ok(()) => {}
-                Err(ReplayCheckError::ClockSkew { skew_seconds }) => {
-                    if allow_anomaly_for(active, peer_ip) {
-                        emit_event(
-                            &self.event_tx,
-                            &self.wake_ui,
-                            AppEvent::ClockSkewDetected {
-                                peer_ip,
-                                skew_seconds,
-                            },
-                        );
-                    }
-                    return;
-                }
+                Err(ReplayCheckError::ClockSkew { .. }) => return,
                 Err(ReplayCheckError::DuplicateMessage) => {
                     // 重複メッセージは二重保存しないが Ack のみ再送可能とする
                     spawn_ack_reply_for(active, sender_id, message_id);
@@ -413,11 +422,7 @@ impl Coordinator {
             return;
         }
 
-        let updated_thread = {
-            let mut log_guard = self
-                .shared_log
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let updated_thread = super::with_shared_log_write(&self.shared_log, |log_guard| {
             let peer_thread = ThreadKey::Peer(receiver_id.to_string());
             if log_guard.update_delivery_ack(&peer_thread, message_id, receiver_id) {
                 Some(peer_thread)
@@ -427,7 +432,7 @@ impl Coordinator {
             } else {
                 None
             }
-        };
+        });
 
         if let Some(thread) = updated_thread {
             self.emit(AppEvent::DeliveryUpdated {
@@ -447,7 +452,6 @@ impl Coordinator {
         now_unix: i64,
     ) {
         let mut updated: Option<(ThreadKey, usize, usize)> = None;
-        let mut skew_event: Option<AppEvent> = None;
 
         if let Some(active) = &mut self.active {
             if sender_id == active.ephemeral_peer_id
@@ -463,50 +467,46 @@ impl Coordinator {
             }
 
             let replay_key = format!("del:{message_id}");
-            match active
-                .replay
-                .check_and_record(sender_id, &replay_key, timestamp, now_unix)
+            if super::check_replay_or_report(
+                active,
+                super::ReplayCheckContext {
+                    peer_ip,
+                    sender_id,
+                    key: &replay_key,
+                    timestamp,
+                    now_unix,
+                },
+                &self.event_tx,
+                &self.wake_ui,
+            )
+            .is_err()
             {
-                Ok(()) => {}
-                Err(ReplayCheckError::ClockSkew { skew_seconds }) => {
-                    if allow_anomaly_for(active, peer_ip) {
-                        skew_event = Some(AppEvent::ClockSkewDetected {
-                            peer_ip,
-                            skew_seconds,
-                        });
-                    }
-                }
-                Err(ReplayCheckError::DuplicateMessage) => return,
+                return;
             }
 
-            if skew_event.is_none() {
+            {
                 let thread = if is_broadcast {
                     ThreadKey::Broadcast
                 } else {
                     ThreadKey::Peer(sender_id.to_string())
                 };
-                let mut log_guard = self
-                    .shared_log
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if log_guard.mark_message_deleted(&thread, message_id, sender_id) {
-                    let new_count = log_guard.thread_len(&thread);
-                    let total_log_bytes = log_guard.current_total_bytes();
-                    updated = Some((thread, new_count, total_log_bytes));
-                } else {
-                    record_pending_early_delete(
-                        &mut active.pending_early_deletes,
-                        sender_id,
-                        message_id,
-                        Instant::now(),
-                    );
-                }
+                super::with_shared_log_write(&self.shared_log, |log_guard| {
+                    if log_guard.mark_message_deleted(&thread, message_id, sender_id) {
+                        let new_count = log_guard.thread_len(&thread);
+                        let total_log_bytes = log_guard.current_total_bytes();
+                        updated = Some((thread, new_count, total_log_bytes));
+                    } else {
+                        record_pending_early_delete(
+                            &mut active.pending_early_deletes,
+                            sender_id,
+                            message_id,
+                            Instant::now(),
+                        );
+                    }
+                });
             }
         }
 
-        if let Some(ev) = skew_event {
-            self.emit(ev);
-        }
         if let Some((thread, new_count, total_log_bytes)) = updated {
             self.emit(AppEvent::ThreadUpdated {
                 thread,

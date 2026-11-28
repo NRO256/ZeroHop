@@ -393,6 +393,68 @@ fn allow_anomaly_for(active: &ActiveSession, peer_ip: IpAddr) -> bool {
     }
 }
 
+fn with_shared_log_read<R>(
+    shared_log: &Arc<RwLock<SessionLog>>,
+    f: impl FnOnce(&SessionLog) -> R,
+) -> R {
+    let guard = shared_log
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&guard)
+}
+
+fn with_shared_log_write<R>(
+    shared_log: &Arc<RwLock<SessionLog>>,
+    f: impl FnOnce(&mut SessionLog) -> R,
+) -> R {
+    let mut guard = shared_log
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&mut guard)
+}
+
+fn report_clock_skew_if_allowed(
+    active: &ActiveSession,
+    peer_ip: IpAddr,
+    skew_seconds: i64,
+    event_tx: &std::sync::mpsc::Sender<AppEvent>,
+    wake_ui: &Arc<dyn Fn() + Send + Sync>,
+) {
+    if allow_anomaly_for(active, peer_ip) {
+        emit_event(
+            event_tx,
+            wake_ui,
+            AppEvent::ClockSkewDetected {
+                peer_ip,
+                skew_seconds,
+            },
+        );
+    }
+}
+
+struct ReplayCheckContext<'a> {
+    peer_ip: IpAddr,
+    sender_id: &'a str,
+    key: &'a str,
+    timestamp: i64,
+    now_unix: i64,
+}
+
+fn check_replay_or_report(
+    active: &mut ActiveSession,
+    ctx: ReplayCheckContext<'_>,
+    event_tx: &std::sync::mpsc::Sender<AppEvent>,
+    wake_ui: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<(), crate::crypto::replay::ReplayCheckError> {
+    let res = active
+        .replay
+        .check_and_record(ctx.sender_id, ctx.key, ctx.timestamp, ctx.now_unix);
+    if let Err(crate::crypto::replay::ReplayCheckError::ClockSkew { skew_seconds }) = res {
+        report_clock_skew_if_allowed(active, ctx.peer_ip, skew_seconds, event_tx, wake_ui);
+    }
+    res
+}
+
 impl Coordinator {
     fn emit(&self, event: AppEvent) {
         emit_event(&self.event_tx, &self.wake_ui, event);
@@ -526,21 +588,13 @@ impl Coordinator {
                 new_cfg.sanitize();
                 self.config = new_cfg.clone();
                 let new_limit = self.config.max_total_log_bytes();
-                let evicted = {
-                    let mut guard = self
-                        .shared_log
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let evicted = with_shared_log_write(&self.shared_log, |guard| {
                     guard.set_max_total_bytes(new_limit)
-                };
+                });
                 if evicted > 0 && self.active.is_some() {
-                    let count = {
-                        let guard = self
-                            .shared_log
-                            .read()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let count = with_shared_log_read(&self.shared_log, |guard| {
                         guard.thread_len(&ThreadKey::Broadcast)
-                    };
+                    });
                     self.emit(AppEvent::ThreadUpdated {
                         thread: ThreadKey::Broadcast,
                         new_count: count,
@@ -911,11 +965,7 @@ impl Coordinator {
     }
 
     fn current_log_bytes(&self) -> usize {
-        let guard = self
-            .shared_log
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.current_total_bytes()
+        with_shared_log_read(&self.shared_log, |guard| guard.current_total_bytes())
     }
 
     fn handle_internal_msg(&mut self, msg: InternalMsg, internal_tx: &mpsc::Sender<InternalMsg>) {
@@ -958,13 +1008,9 @@ impl Coordinator {
                 result,
             } => {
                 if let Err(reason) = result {
-                    let updated = {
-                        let mut guard = self
-                            .shared_log
-                            .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let updated = with_shared_log_write(&self.shared_log, |guard| {
                         guard.mark_delivery_failed(&thread, &message_id, None)
-                    };
+                    });
                     if updated {
                         self.emit(AppEvent::DeliveryUpdated { thread, message_id });
                     }
@@ -979,18 +1025,15 @@ impl Coordinator {
                 failures,
             } => {
                 if !failures.is_empty() {
-                    let mut any_updated = false;
-                    {
-                        let mut guard = self
-                            .shared_log
-                            .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let any_updated = with_shared_log_write(&self.shared_log, |guard| {
+                        let mut updated = false;
                         for (peer_id, _) in &failures {
                             if guard.mark_delivery_failed(&thread, &message_id, Some(peer_id)) {
-                                any_updated = true;
+                                updated = true;
                             }
                         }
-                    }
+                        updated
+                    });
                     if any_updated {
                         self.emit(AppEvent::DeliveryUpdated { thread, message_id });
                     }
@@ -1005,15 +1048,14 @@ impl Coordinator {
                     let mut list_changed = false;
                     if let Some(active) = &mut self.active {
                         active.manual_pending_endpoints.remove(&target_addr);
-                        let log_guard = self
-                            .shared_log
-                            .read()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if matches!(
-                            active.peers.mark_offline(&temp_id, &log_guard),
-                            crate::domain::model::OfflineTransition::RemovedEmpty
-                                | crate::domain::model::OfflineTransition::MarkedOffline
-                        ) {
+                        let removed_or_off = with_shared_log_read(&self.shared_log, |log_guard| {
+                            matches!(
+                                active.peers.mark_offline(&temp_id, log_guard),
+                                crate::domain::model::OfflineTransition::RemovedEmpty
+                                    | crate::domain::model::OfflineTransition::MarkedOffline
+                            )
+                        });
+                        if removed_or_off {
                             list_changed = true;
                         }
                     }

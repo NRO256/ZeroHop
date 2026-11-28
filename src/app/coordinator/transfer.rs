@@ -8,9 +8,7 @@ use zeroize::Zeroizing;
 
 use super::{ActiveSession, Coordinator, InternalMsg, emit_event};
 use crate::app::state::{AppEvent, AppStateKind};
-use crate::crypto::replay::{
-    DEFAULT_TIMESTAMP_WINDOW_SECS, ReplayCheckError, check_timestamp_window,
-};
+use crate::crypto::replay::{DEFAULT_TIMESTAMP_WINDOW_SECS, check_timestamp_window};
 use crate::domain::model::{DeliveryState, InMemoryChatMessage, ThreadKey};
 use crate::domain::protocol::TcpPayload;
 use crate::domain::validation::{
@@ -26,6 +24,26 @@ use crate::storage::transfer_store::{EncryptedTransferTempFile, compute_file_sha
 
 const MAX_PENDING_FILE_OFFERS: usize = 16;
 const MAX_CONCURRENT_FILE_TRANSFERS: usize = 4;
+
+pub(super) struct InboundFileOfferArgs<'a> {
+    pub(super) peer_ip: IpAddr,
+    pub(super) transfer_id: &'a str,
+    pub(super) sender_id: &'a str,
+    pub(super) filename: &'a str,
+    pub(super) file_size: u64,
+    pub(super) sha256_hex: &'a str,
+    pub(super) timestamp: i64,
+    pub(super) now_unix: i64,
+}
+
+pub(super) struct InboundFileResponseArgs<'a> {
+    pub(super) peer_ip: IpAddr,
+    pub(super) transfer_id: &'a str,
+    pub(super) sender_id: &'a str,
+    pub(super) accepted: bool,
+    pub(super) timestamp: i64,
+    pub(super) now_unix: i64,
+}
 
 pub(super) struct OutboundTransferState {
     pub peer_id: String,
@@ -371,18 +389,17 @@ impl Coordinator {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn handle_inbound_file_offer(
-        &mut self,
-        peer_ip: IpAddr,
-        transfer_id: &str,
-        sender_id: &str,
-        filename: &str,
-        file_size: u64,
-        sha256_hex: &str,
-        timestamp: i64,
-        now_unix: i64,
-    ) {
+    pub(super) fn handle_inbound_file_offer(&mut self, args: InboundFileOfferArgs<'_>) {
+        let InboundFileOfferArgs {
+            peer_ip,
+            transfer_id,
+            sender_id,
+            filename,
+            file_size,
+            sha256_hex,
+            timestamp,
+            now_unix,
+        } = args;
         let Ok(clean_filename) = sanitize_filename(filename) else {
             return;
         };
@@ -408,21 +425,21 @@ impl Coordinator {
         if normalize_ip(peer.ip) != normalize_ip(peer_ip) {
             return;
         }
-        match active
-            .replay
-            .check_and_record(sender_id, transfer_id, timestamp, now_unix)
+        if super::check_replay_or_report(
+            active,
+            super::ReplayCheckContext {
+                peer_ip,
+                sender_id,
+                key: transfer_id,
+                timestamp,
+                now_unix,
+            },
+            &self.event_tx,
+            &self.wake_ui,
+        )
+        .is_err()
         {
-            Ok(()) => {}
-            Err(ReplayCheckError::ClockSkew { skew_seconds }) => {
-                if super::allow_anomaly_for(active, peer_ip) {
-                    self.emit(AppEvent::ClockSkewDetected {
-                        peer_ip,
-                        skew_seconds,
-                    });
-                }
-                return;
-            }
-            Err(ReplayCheckError::DuplicateMessage) => return,
+            return;
         }
 
         let peer_addr = SocketAddr::new(peer.ip, peer.tcp_port);
@@ -498,21 +515,21 @@ impl Coordinator {
         };
 
         let replay_key = format!("fcancel:{transfer_id}");
-        match active
-            .replay
-            .check_and_record(sender_id, &replay_key, timestamp, now_unix)
+        if super::check_replay_or_report(
+            active,
+            super::ReplayCheckContext {
+                peer_ip,
+                sender_id,
+                key: &replay_key,
+                timestamp,
+                now_unix,
+            },
+            &self.event_tx,
+            &self.wake_ui,
+        )
+        .is_err()
         {
-            Ok(()) => {}
-            Err(ReplayCheckError::ClockSkew { skew_seconds }) => {
-                if super::allow_anomaly_for(active, peer_ip) {
-                    self.emit(AppEvent::ClockSkewDetected {
-                        peer_ip,
-                        skew_seconds,
-                    });
-                }
-                return;
-            }
-            Err(ReplayCheckError::DuplicateMessage) => return,
+            return;
         }
 
         match kind {
@@ -559,17 +576,19 @@ impl Coordinator {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_inbound_file_response(
         &mut self,
-        peer_ip: IpAddr,
-        transfer_id: &str,
-        sender_id: &str,
-        accepted: bool,
-        timestamp: i64,
-        now_unix: i64,
+        args: InboundFileResponseArgs<'_>,
         internal_tx: &mpsc::Sender<InternalMsg>,
     ) {
+        let InboundFileResponseArgs {
+            peer_ip,
+            transfer_id,
+            sender_id,
+            accepted,
+            timestamp,
+            now_unix,
+        } = args;
         if validate_transfer_id(transfer_id).is_err() || validate_identifier(sender_id).is_err() {
             return;
         }
@@ -591,21 +610,21 @@ impl Coordinator {
         }
 
         let replay_key = format!("fresp:{transfer_id}");
-        match active
-            .replay
-            .check_and_record(sender_id, &replay_key, timestamp, now_unix)
+        if super::check_replay_or_report(
+            active,
+            super::ReplayCheckContext {
+                peer_ip,
+                sender_id,
+                key: &replay_key,
+                timestamp,
+                now_unix,
+            },
+            &self.event_tx,
+            &self.wake_ui,
+        )
+        .is_err()
         {
-            Ok(()) => {}
-            Err(ReplayCheckError::ClockSkew { skew_seconds }) => {
-                if super::allow_anomaly_for(active, peer_ip) {
-                    self.emit(AppEvent::ClockSkewDetected {
-                        peer_ip,
-                        skew_seconds,
-                    });
-                }
-                return;
-            }
-            Err(ReplayCheckError::DuplicateMessage) => return,
+            return;
         }
 
         let Some(tr) = active.outbound_transfers.get_mut(transfer_id) else {
@@ -711,12 +730,13 @@ impl Coordinator {
             now_unix,
             DEFAULT_TIMESTAMP_WINDOW_SECS,
         ) {
-            if super::allow_anomaly_for(active, chunk.peer_ip) {
-                self.emit(AppEvent::ClockSkewDetected {
-                    peer_ip: chunk.peer_ip,
-                    skew_seconds,
-                });
-            }
+            super::report_clock_skew_if_allowed(
+                active,
+                chunk.peer_ip,
+                skew_seconds,
+                &self.event_tx,
+                &self.wake_ui,
+            );
             return;
         }
         let Ok(temp_disk_key) = active.keys.with_temp_disk_key(|k| Zeroizing::new(*k)) else {

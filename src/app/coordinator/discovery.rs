@@ -22,6 +22,18 @@ use crate::network::udp_discovery::{
     send_encrypted_beacon,
 };
 
+pub(super) struct InboundHelloArgs<'a> {
+    pub(super) peer_ip: IpAddr,
+    pub(super) sender_id: &'a str,
+    pub(super) sender_name: &'a str,
+    pub(super) tcp_port: u16,
+    pub(super) status: UserStatus,
+    pub(super) timestamp: i64,
+    pub(super) seq: u64,
+    pub(super) advertised_ip: Option<IpAddr>,
+    pub(super) now_unix: i64,
+}
+
 const MAX_PEER_SEQ_TRACKED: usize = 512;
 
 fn prune_hello_cooldowns(
@@ -320,19 +332,18 @@ impl Coordinator {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn handle_inbound_hello(
-        &mut self,
-        peer_ip: IpAddr,
-        sender_id: &str,
-        sender_name: &str,
-        tcp_port: u16,
-        status: UserStatus,
-        timestamp: i64,
-        seq: u64,
-        advertised_ip: Option<IpAddr>,
-        now_unix: i64,
-    ) {
+    pub(super) fn handle_inbound_hello(&mut self, args: InboundHelloArgs<'_>) {
+        let InboundHelloArgs {
+            peer_ip,
+            sender_id,
+            sender_name,
+            tcp_port,
+            status,
+            timestamp,
+            seq,
+            advertised_ip,
+            now_unix,
+        } = args;
         if validate_identifier(sender_id).is_err() || validate_port(tcp_port).is_err() || seq == 0 {
             return;
         }
@@ -351,11 +362,14 @@ impl Coordinator {
         if let Err(skew_seconds) =
             check_timestamp_window(timestamp, now_unix, DEFAULT_TIMESTAMP_WINDOW_SECS)
         {
-            if self.allow_anomaly_now(peer_ip) {
-                self.emit(AppEvent::ClockSkewDetected {
+            if let Some(active) = &self.active {
+                super::report_clock_skew_if_allowed(
+                    active,
                     peer_ip,
                     skew_seconds,
-                });
+                    &self.event_tx,
+                    &self.wake_ui,
+                );
             }
             return;
         }
