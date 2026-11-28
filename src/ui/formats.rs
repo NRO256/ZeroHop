@@ -69,15 +69,46 @@ pub(crate) fn format_unix_datetime(ts: i64) -> String {
 }
 
 pub(crate) fn summarize_message_body(body: &str, max_chars: usize) -> String {
-    let single = body.replace("\r\n", " / ").replace('\n', " / ");
-    let has_nl = body.contains('\n');
-    let count = single.chars().count();
-    if has_nl || count > max_chars {
-        let head: String = single.chars().take(max_chars).collect();
-        format!("{head}… [Enterで全文]")
-    } else {
-        single
+    let mut head = String::with_capacity(max_chars.min(body.len()).saturating_add(16));
+    let mut out_chars = 0usize;
+    let mut truncated = false;
+    let mut has_nl = false;
+    let mut chars = body.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        let is_newline = if ch == '\r' && chars.peek() == Some(&'\n') {
+            chars.next();
+            true
+        } else {
+            ch == '\n'
+        };
+        if is_newline {
+            has_nl = true;
+            for sep_ch in " / ".chars() {
+                if out_chars < max_chars {
+                    head.push(sep_ch);
+                    out_chars += 1;
+                } else {
+                    truncated = true;
+                    break;
+                }
+            }
+            if truncated {
+                break;
+            }
+        } else if out_chars < max_chars {
+            head.push(ch);
+            out_chars += 1;
+        } else {
+            truncated = true;
+            break;
+        }
     }
+
+    if has_nl || truncated {
+        head.push_str("… [Enterで全文]");
+    }
+    head
 }
 
 pub(crate) fn normalize_crlf(body: &str) -> String {

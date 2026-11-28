@@ -24,7 +24,6 @@ use crate::domain::model::{
 };
 use crate::domain::session_log::{SearchHit, SessionLog};
 use crate::domain::validation::{validate_and_normalize_display_name, validate_password};
-use crate::network::AnomalyEvent;
 use crate::network::nic::{NicInfo, resolve_active_nic_from_str};
 use crate::network::rate_limit::{AnomalyRateLimiter, UdpIpRateLimiter};
 use crate::network::tcp_transport::{InboundTcpEvent, bind_tcp_listener, spawn_tcp_listener_task};
@@ -32,8 +31,12 @@ use crate::network::udp_discovery::{
     DEFAULT_BEACON_INTERVAL, DEFAULT_NIC_REFRESH_INTERVAL, DEFAULT_PEER_TIMEOUT_SECS,
     bind_udp_socket, normalize_ip, send_encrypted_bye_twice,
 };
+use crate::network::{
+    AnomalyEvent, format_user_friendly_crypto_error, format_user_friendly_network_error,
+};
 use crate::storage::cache_wipe::wipe_cache_dir;
 use crate::storage::config::{LocalConfig, load_config, save_config};
+use crate::storage::format_user_friendly_storage_error;
 use crate::storage::paths::AppPaths;
 
 use discovery::PeerSeqTracker;
@@ -504,7 +507,7 @@ impl Coordinator {
             } => {
                 if self.state != AppStateKind::LoggedOut {
                     self.emit(AppEvent::LoginFailed {
-                        reason: "すでにログイン中またはログイン処理中です".to_string(),
+                        reason: "すでにログイン中またはログイン処理中です。".to_string(),
                     });
                     return false;
                 }
@@ -603,7 +606,8 @@ impl Coordinator {
                 }
                 if let Err(err) = save_config(&self.options.paths, &new_cfg) {
                     self.emit(AppEvent::ErrorNotice(format!(
-                        "設定の保存に失敗しました: {err}"
+                        "設定の保存に失敗しました。{}",
+                        format_user_friendly_storage_error(&err)
                     )));
                 }
                 false
@@ -714,7 +718,7 @@ impl Coordinator {
             });
             self.set_state(AppStateKind::LoggedOut);
             self.emit(AppEvent::LoginFailed {
-                reason: "ログインをキャンセルしました".to_string(),
+                reason: "ログインをキャンセルしました。".to_string(),
             });
             return false;
         }
@@ -724,14 +728,15 @@ impl Coordinator {
             Ok(Err(err)) => {
                 self.set_state(AppStateKind::LoggedOut);
                 self.emit(AppEvent::LoginFailed {
-                    reason: err.to_string(),
+                    reason: format_user_friendly_crypto_error(&err),
                 });
                 return false;
             }
-            Err(join_err) => {
+            Err(_) => {
                 self.set_state(AppStateKind::LoggedOut);
                 self.emit(AppEvent::LoginFailed {
-                    reason: format!("鍵導出タスクエラー: {join_err}"),
+                    reason: "暗号鍵の準備中に問題が発生しました。再度ログインをお試しください。"
+                        .to_string(),
                 });
                 return false;
             }
@@ -758,7 +763,10 @@ impl Coordinator {
                 keys.zeroize_now();
                 self.set_state(AppStateKind::LoggedOut);
                 self.emit(AppEvent::LoginFailed {
-                    reason: format!("TCPポート確保失敗: {err}"),
+                    reason: format!(
+                        "TCP待受ポートを確保できませんでした。{}",
+                        format_user_friendly_network_error(&err)
+                    ),
                 });
                 return false;
             }
@@ -777,7 +785,10 @@ impl Coordinator {
                     keys.zeroize_now();
                     self.set_state(AppStateKind::LoggedOut);
                     self.emit(AppEvent::LoginFailed {
-                        reason: format!("UDPポート確保失敗: {err}"),
+                        reason: format!(
+                            "UDP検出ポートを確保できませんでした。{}",
+                            format_user_friendly_network_error(&err)
+                        ),
                     });
                     return false;
                 }
@@ -809,7 +820,7 @@ impl Coordinator {
                 keys.zeroize_now();
                 self.set_state(AppStateKind::LoggedOut);
                 self.emit(AppEvent::LoginFailed {
-                    reason: err.to_string(),
+                    reason: format_user_friendly_crypto_error(&err),
                 });
                 return false;
             }
@@ -1015,7 +1026,7 @@ impl Coordinator {
                         self.emit(AppEvent::DeliveryUpdated { thread, message_id });
                     }
                     self.emit(AppEvent::ErrorNotice(format!(
-                        "送信に失敗しました。ファイアウォールまたはポート番号を確認してください: {reason}"
+                        "メッセージの送信に失敗しました。{reason}"
                     )));
                 }
             }
@@ -1063,7 +1074,7 @@ impl Coordinator {
                         self.emit(AppEvent::PeerListChanged(active.peers.list_views()));
                     }
                     self.emit(AppEvent::ErrorNotice(format!(
-                        "手動ピア接続に失敗しました。ファイアウォールまたはポート番号を確認してください: {reason}"
+                        "手動ピア接続に失敗しました。{reason}"
                     )));
                 }
             }
@@ -1093,7 +1104,7 @@ impl Coordinator {
                 if let Err(reason) = result {
                     self.finish_outbound_transfer_with_error(
                         &transfer_id,
-                        format!("ファイル送信要求に失敗しました: {reason}"),
+                        format!("ファイル送信要求の送信に失敗しました。{reason}"),
                     );
                 }
             }

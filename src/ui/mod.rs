@@ -103,6 +103,8 @@ pub(crate) const WM_APP_TRAY_CALLBACK: u32 = WM_APP + 3;
 pub(crate) const TIMER_AUTO_AWAY: usize = 1;
 pub(crate) const TIMER_DELIVERY_DEBOUNCE: usize = 2;
 pub(crate) const DELIVERY_DEBOUNCE_MS: u32 = 250;
+pub(crate) const TIMER_LV_CONTENDED_RETRY: usize = 3;
+pub(crate) const LV_CONTENDED_RETRY_MS: u32 = 30;
 
 pub(crate) fn should_auto_logout_on_lock(
     app_state: AppStateKind,
@@ -302,18 +304,24 @@ pub(crate) fn write_utf16_buf(dst: *mut u16, cap: i32, text: &str) {
         return;
     }
     let max_units = (cap as usize).saturating_sub(1);
-    let mut units: Vec<u16> = text.encode_utf16().take(max_units).collect();
-    if units.len() == max_units
-        && let Some(&last) = units.last()
-        && (0xD800..=0xDBFF).contains(&last)
-    {
-        units.pop();
+    let mut written = 0usize;
+    let mut unit_buf = [0u16; 2];
+    for ch in text.chars() {
+        let encoded = ch.encode_utf16(&mut unit_buf);
+        if written + encoded.len() > max_units {
+            break;
+        }
+        for &u in encoded.iter() {
+            unsafe {
+                *dst.add(written) = u;
+            }
+            written += 1;
+        }
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
-        *dst.add(units.len()) = 0;
+        *dst.add(written) = 0;
     }
-    units.zeroize();
+    unit_buf.zeroize();
 }
 
 pub(crate) fn read_window_text(hwnd: HWND) -> String {
@@ -412,7 +420,13 @@ fn run_guarded_modal<Snap, Res, Post>(
 fn handle_options_modal(hwnd: HWND) {
     run_guarded_modal(
         hwnd,
-        |s| Some((s.config.clone(), s.paths.clone(), s.dpi)),
+        |s| {
+            matches!(
+                s.app_state,
+                AppStateKind::LoggedOut | AppStateKind::LoggedIn
+            )
+            .then(|| (s.config.clone(), s.paths.clone(), s.dpi))
+        },
         |(cfg, paths, dpi)| show_options_dialog(hwnd, &cfg, &paths, dpi),
         |handles, state, updated| {
             let new_cfg = updated?;
@@ -828,6 +842,10 @@ unsafe fn handle_wm_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         logout_initiated_while_locked: false,
         pending_delivery_sync: false,
         delivery_debounce_timer_active: false,
+        lv_contended_timer_active: false,
+        last_peer_list_labels: Vec::new(),
+        last_peer_list_sel: None,
+        uia_alert_limiter: uia_notify::UiaAlertLimiter::new(),
         pending_reply: None,
     };
     if let Ok(mut slot) = init_box.join_slot.lock() {
@@ -912,6 +930,20 @@ unsafe fn handle_wm_timer(hwnd: HWND, wparam: WPARAM) -> LRESULT {
         if let Some(lv) = lv_opt {
             apply_virtual_listview_sync(lv);
         }
+    } else if wparam == TIMER_LV_CONTENDED_RETRY {
+        unsafe { KillTimer(hwnd, TIMER_LV_CONTENDED_RETRY) };
+        let lv_opt = with_ui_and_state_mut(|handles, state| {
+            state.lv_contended_timer_active = false;
+            if state.app_state == AppStateKind::LoggedIn {
+                Some(prepare_virtual_listview_sync(handles, state, false))
+            } else {
+                None
+            }
+        })
+        .flatten();
+        if let Some(lv) = lv_opt {
+            apply_virtual_listview_sync(lv);
+        }
     }
     0
 }
@@ -955,12 +987,36 @@ unsafe fn handle_wm_activate(hwnd: HWND, wparam: WPARAM) -> LRESULT {
     0
 }
 
+fn clear_window_text_if_nonempty(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        if windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(hwnd) > 0 {
+            let empty = to_wide("");
+            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowTextW(hwnd, empty.as_ptr());
+        }
+    }
+}
+
 fn handle_wm_command(hwnd: HWND, wparam: WPARAM) -> Option<LRESULT> {
     let id = wparam & 0xFFFF;
     let code = ((wparam >> 16) & 0xFFFF) as u32;
     match id {
+        IDC_LOGIN_NAME_EDIT if code == EN_CHANGE => {
+            with_ui_and_state(|handles, state| {
+                if state.app_state == AppStateKind::LoggedOut {
+                    clear_window_text_if_nonempty(handles.login_status);
+                }
+            });
+        }
         IDC_LOGIN_PASS_EDIT if code == EN_CHANGE => {
-            with_ui(update_password_guide);
+            with_ui_and_state(|handles, state| {
+                update_password_guide(handles);
+                if state.app_state == AppStateKind::LoggedOut {
+                    clear_window_text_if_nonempty(handles.login_status);
+                }
+            });
         }
         IDC_LOGIN_SHOW_PASS if code == BN_CLICKED => {
             with_ui(toggle_password_visibility);
@@ -979,6 +1035,13 @@ fn handle_wm_command(hwnd: HWND, wparam: WPARAM) -> Option<LRESULT> {
         IDC_MAIN_SEND_BTN if code == BN_CLICKED => send_current_input(),
         IDC_MAIN_FILE_BTN if code == BN_CLICKED => handle_file_button_clicked(hwnd),
         IDC_MAIN_REPLY_CLEAR_BTN if code == BN_CLICKED => clear_pending_reply_and_relayout(hwnd),
+        IDC_LOCK_PASS_EDIT if code == EN_CHANGE => {
+            with_ui_and_state(|handles, state| {
+                if state.app_state == AppStateKind::Locked {
+                    clear_window_text_if_nonempty(handles.lock_status);
+                }
+            });
+        }
         IDC_LOCK_UNLOCK_BTN if code == BN_CLICKED => submit_unlock(),
         IDC_LOCK_LOGOUT_BTN if code == BN_CLICKED => handle_logout_request(hwnd),
         IDM_STATUS_ONLINE | IDM_STATUS_AWAY | IDM_STATUS_BUSY => {
@@ -988,7 +1051,7 @@ fn handle_wm_command(hwnd: HWND, wparam: WPARAM) -> Option<LRESULT> {
                 _ => UserStatus::Online,
             };
             with_ui_and_state_mut(|handles, state| {
-                if state.app_state == AppStateKind::LoggedIn {
+                if state.app_state == AppStateKind::LoggedIn && !state.modal_open {
                     state.auto_away_triggered = false;
                     state.status = next_status;
                     sync_status_menu_check(handles.hmenu_status, next_status);
@@ -1007,18 +1070,36 @@ fn handle_wm_command(hwnd: HWND, wparam: WPARAM) -> Option<LRESULT> {
         IDM_SEARCH => handle_search_modal(hwnd),
         IDM_TOGGLE_SOUND => {
             with_ui_and_state_mut(|handles, state| {
-                if state.app_state == AppStateKind::Locked {
+                if state.modal_open
+                    || !matches!(
+                        state.app_state,
+                        AppStateKind::LoggedOut | AppStateKind::LoggedIn
+                    )
+                {
                     return;
                 }
                 state.config.sound_enabled = !state.config.sound_enabled;
                 let next = state.config.clone();
                 sync_option_menu_checks(handles.hmenu_main, &next);
                 let _ = state.cmd_tx.try_send(UiCommand::UpdateConfig(next));
+                if state.app_state == AppStateKind::LoggedIn {
+                    let msg = if state.config.sound_enabled {
+                        "効果音・通知音を有効にしました。"
+                    } else {
+                        "効果音・通知音を無効にしました。"
+                    };
+                    set_notice_text(handles, state, msg);
+                }
             });
         }
         IDM_TOGGLE_SEND_ON_ENTER => {
             with_ui_and_state_mut(|handles, state| {
-                if state.app_state == AppStateKind::Locked {
+                if state.modal_open
+                    || !matches!(
+                        state.app_state,
+                        AppStateKind::LoggedOut | AppStateKind::LoggedIn
+                    )
+                {
                     return;
                 }
                 state.config.send_on_enter = !state.config.send_on_enter;
@@ -1026,17 +1107,30 @@ fn handle_wm_command(hwnd: HWND, wparam: WPARAM) -> Option<LRESULT> {
                 set_input_send_on_enter(handles.main_input_edit, next.send_on_enter);
                 sync_option_menu_checks(handles.hmenu_main, &next);
                 let _ = state.cmd_tx.try_send(UiCommand::UpdateConfig(next));
+                if state.app_state == AppStateKind::LoggedIn {
+                    let msg = if state.config.send_on_enter {
+                        "Enterキーでの送信を有効にしました。"
+                    } else {
+                        "Ctrl+Enterでの送信に切り替えました。"
+                    };
+                    set_notice_text(handles, state, msg);
+                }
             });
         }
         IDM_LOGOUT => handle_logout_request(hwnd),
         IDM_EXIT => handle_exit_request(hwnd),
         IDM_SHOW_DETAIL => open_selected_message_detail(hwnd),
-        IDM_RETRY_SELECTED => retry_selected_message(),
+        IDM_RETRY_SELECTED => {
+            let blocked = with_state(|s| s.modal_open).unwrap_or(true);
+            if !blocked {
+                retry_selected_message();
+            }
+        }
         IDM_EXPORT_CHAT_LOG => export_current_chat_log(hwnd),
         IDM_INSERT_MENTION => show_mention_picker_menu(hwnd),
         IDM_CLEAR_CURRENT => {
             with_ui_and_state_mut(|handles, state| {
-                if state.app_state == AppStateKind::LoggedIn {
+                if state.app_state == AppStateKind::LoggedIn && !state.modal_open {
                     let thread = state.active_thread.clone();
                     let _ = state.cmd_tx.try_send(UiCommand::ClearSessionChat {
                         thread: Some(thread),
@@ -1047,7 +1141,7 @@ fn handle_wm_command(hwnd: HWND, wparam: WPARAM) -> Option<LRESULT> {
         }
         IDM_CLEAR_ALL => {
             with_ui_and_state_mut(|handles, state| {
-                if state.app_state == AppStateKind::LoggedIn {
+                if state.app_state == AppStateKind::LoggedIn && !state.modal_open {
                     let _ = state
                         .cmd_tx
                         .try_send(UiCommand::ClearSessionChat { thread: None });
@@ -1056,11 +1150,16 @@ fn handle_wm_command(hwnd: HWND, wparam: WPARAM) -> Option<LRESULT> {
             });
         }
         IDM_SEND_FILE => start_send_file_flow(hwnd),
-        IDM_CANCEL_FILE_TRANSFER => cancel_active_file_transfer(),
+        IDM_CANCEL_FILE_TRANSFER => {
+            let blocked = with_state(|s| s.modal_open).unwrap_or(true);
+            if !blocked {
+                cancel_active_file_transfer();
+            }
+        }
         IDM_ADD_MANUAL_PEER => handle_manual_peer_modal(hwnd),
         IDM_REFRESH_NETWORK => {
             with_state(|state| {
-                if state.app_state == AppStateKind::LoggedIn {
+                if state.app_state == AppStateKind::LoggedIn && !state.modal_open {
                     let _ = state.cmd_tx.try_send(UiCommand::RefreshNetwork);
                 }
             });
@@ -1107,7 +1206,25 @@ unsafe fn handle_wm_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
     let hdr = unsafe { &*(lparam as *const windows_sys::Win32::UI::Controls::NMHDR) };
     if hdr.idFrom == IDC_MAIN_CHAT_LIST {
         if hdr.code == windows_sys::Win32::UI::Controls::LVN_GETDISPINFOW {
-            with_state(|state| handle_lv_getdispinfo(lparam, state));
+            let contended =
+                with_state(|state| handle_lv_getdispinfo(lparam, state)).unwrap_or(false);
+            if contended {
+                let start_retry = with_state_mut(|state| {
+                    if state.app_state == AppStateKind::LoggedIn && !state.lv_contended_timer_active
+                    {
+                        state.lv_contended_timer_active = true;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if start_retry {
+                    unsafe {
+                        SetTimer(hwnd, TIMER_LV_CONTENDED_RETRY, LV_CONTENDED_RETRY_MS, None);
+                    }
+                }
+            }
             return Some(0);
         }
         if hdr.code == windows_sys::Win32::UI::Controls::LVN_ITEMACTIVATE {
@@ -1151,6 +1268,7 @@ unsafe fn handle_wm_destroy(hwnd: HWND) -> LRESULT {
     unsafe {
         KillTimer(hwnd, TIMER_AUTO_AWAY);
         KillTimer(hwnd, TIMER_DELIVERY_DEBOUNCE);
+        KillTimer(hwnd, TIMER_LV_CONTENDED_RETRY);
     }
     with_ui_and_state_mut(|handles, state| {
         state.window_alive.store(false, Ordering::SeqCst);
@@ -1417,5 +1535,27 @@ mod tests {
             false,
             base + Duration::from_secs(30 * 60),
         ));
+    }
+
+    #[test]
+    fn write_utf16_buf_writes_safely_without_splitting_surrogate_pairs() {
+        let mut buf = [0xFFFFu16; 4];
+        // "A😀B" = 'A' (1 unit) + '😀' (2 units) + 'B' (1 unit), cap=4 => max_units=3 -> "A😀\0"
+        write_utf16_buf(buf.as_mut_ptr(), 4, "A😀B");
+        assert_eq!(buf[0], b'A' as u16);
+        assert!(buf[1] >= 0xD800 && buf[1] <= 0xDBFF);
+        assert!(buf[2] >= 0xDC00 && buf[2] <= 0xDFFF);
+        assert_eq!(buf[3], 0);
+
+        // cap=3 => max_units=2 -> '😀' は2ユニット必要なため分断せず "A\0" で打ち切る
+        let mut small = [0xFFFFu16; 3];
+        write_utf16_buf(small.as_mut_ptr(), 3, "A😀B");
+        assert_eq!(small[0], b'A' as u16);
+        assert_eq!(small[1], 0);
+
+        // cap=1 => 空文字列のみ
+        let mut tiny = [0xFFFFu16; 1];
+        write_utf16_buf(tiny.as_mut_ptr(), 1, "abc");
+        assert_eq!(tiny[0], 0);
     }
 }

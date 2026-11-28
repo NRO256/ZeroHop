@@ -1,11 +1,12 @@
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, EM_SETSEL};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW,
-    ES_AUTOHSCROLL, ES_NUMBER, IDCANCEL, IDOK, SendMessageW, SetWindowTextW, WM_SETFONT, WS_CHILD,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    BM_SETCHECK, BN_CLICKED, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST,
+    CreateWindowExW, EN_CHANGE, ES_AUTOHSCROLL, ES_NUMBER, IDCANCEL, IDOK, SendMessageW,
+    SetWindowTextW, WM_SETFONT, WS_CHILD, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use zerohop::domain::model::{MAX_MAX_MEMORY_MB, MIN_MAX_MEMORY_MB};
@@ -34,6 +35,28 @@ const IDC_DLG_OPT_SEND_ENTER: usize = 4311;
 const IDC_DLG_OPT_HIDE_PREVIEW: usize = 4312;
 const IDC_DLG_OPT_LOCK_LOGOUT: usize = 4313;
 const IDC_DLG_OPT_UIA_ANNOUNCE: usize = 4314;
+const IDC_DLG_OPT_RESET: usize = 4315;
+
+/// ウェルノウンポート（1〜1023）が指定された場合の注意メッセージを返す。
+pub(crate) fn check_port_warnings(udp_port: u16, tcp_port: u16) -> Option<String> {
+    let udp_well_known = (1..=1023).contains(&udp_port);
+    let tcp_well_known = (1..=1023).contains(&tcp_port);
+    match (udp_well_known, tcp_well_known) {
+        (true, true) => Some(
+            "注意: UDP/TCPポートに 1〜1023 が指定されています。環境により権限不足や競合で確保できない場合があります。"
+                .to_string(),
+        ),
+        (true, false) => Some(
+            "注意: UDPポートに 1〜1023 が指定されています。環境により権限不足等で確保できない場合があります。"
+                .to_string(),
+        ),
+        (false, true) => Some(
+            "注意: TCPポートに 1〜1023 が指定されています。環境により権限不足等で確保できない場合があります。"
+                .to_string(),
+        ),
+        (false, false) => None,
+    }
+}
 
 fn parse_u16_in_range(
     hwnd_field: HWND,
@@ -54,6 +77,7 @@ fn parse_u16_in_range(
             unsafe {
                 SetWindowTextW(hwnd_err, msg.as_ptr());
                 SetFocus(hwnd_field);
+                SendMessageW(hwnd_field, EM_SETSEL, 0, -1);
             }
             None
         }
@@ -98,9 +122,98 @@ struct OptionsHandler {
     result: Option<LocalConfig>,
 }
 
+impl OptionsHandler {
+    fn sync_sound_sub_controls(&self) {
+        let master_on = i32::from(is_checked(self.hwnd_sound_master));
+        unsafe {
+            EnableWindow(self.hwnd_sound_login, master_on);
+            EnableWindow(self.hwnd_sound_peer, master_on);
+            EnableWindow(self.hwnd_sound_msg, master_on);
+        }
+    }
+
+    fn apply_defaults(&self) {
+        let def = LocalConfig::default();
+        let fields = [
+            (self.hwnd_udp, def.udp_port.to_string()),
+            (self.hwnd_tcp, def.tcp_port.to_string()),
+            (self.hwnd_mem, def.max_memory_mb.to_string()),
+            (self.hwnd_away, def.auto_away_minutes.to_string()),
+            (
+                self.hwnd_lock_logout,
+                def.auto_logout_on_lock_minutes.to_string(),
+            ),
+        ];
+        unsafe {
+            SendMessageW(self.hwnd_nic, CB_SETCURSEL, 0, 0);
+            for (hwnd, val) in fields {
+                let w = to_wide(&val);
+                SetWindowTextW(hwnd, w.as_ptr());
+            }
+            for (hwnd, checked) in [
+                (self.hwnd_sound_master, def.sound_enabled),
+                (self.hwnd_sound_login, def.sound_on_login_logout),
+                (self.hwnd_sound_peer, def.sound_on_peer_presence),
+                (self.hwnd_sound_msg, def.sound_on_message),
+                (self.hwnd_send_enter, def.send_on_enter),
+                (self.hwnd_hide_preview, def.hide_notification_preview),
+                (self.hwnd_uia_announce, def.uia_announce_incoming),
+            ] {
+                SendMessageW(
+                    hwnd,
+                    BM_SETCHECK,
+                    if checked { BST_CHECKED } else { BST_UNCHECKED } as usize,
+                    0,
+                );
+            }
+        }
+        self.sync_sound_sub_controls();
+        let notice = to_wide("既定値を入力欄に反映しました。「保存」で確定します。");
+        unsafe {
+            SetWindowTextW(self.hwnd_err, notice.as_ptr());
+        }
+    }
+
+    fn update_port_warning_or_clear(&self) {
+        let udp = read_window_text(self.hwnd_udp).trim().parse::<u16>().ok();
+        let tcp = read_window_text(self.hwnd_tcp).trim().parse::<u16>().ok();
+        let msg = match (udp, tcp) {
+            (Some(u), Some(t)) => check_port_warnings(u, t).unwrap_or_default(),
+            (Some(u), None) => check_port_warnings(u, 45101).unwrap_or_default(),
+            (None, Some(t)) => check_port_warnings(45100, t).unwrap_or_default(),
+            (None, None) => String::new(),
+        };
+        let w = to_wide(&msg);
+        unsafe {
+            SetWindowTextW(self.hwnd_err, w.as_ptr());
+        }
+    }
+}
+
 impl ModalHandler for OptionsHandler {
     fn on_command(&mut self, _dlg: HWND, id: usize, code: u32) -> ModalSignal {
+        if code == EN_CHANGE
+            && matches!(
+                id,
+                IDC_DLG_OPT_UDP
+                    | IDC_DLG_OPT_TCP
+                    | IDC_DLG_OPT_MEM
+                    | IDC_DLG_OPT_AWAY
+                    | IDC_DLG_OPT_LOCK_LOGOUT
+            )
+        {
+            self.update_port_warning_or_clear();
+            return ModalSignal::Continue;
+        }
         if code != BN_CLICKED && id != IDOK as usize && id != IDCANCEL as usize {
+            return ModalSignal::Continue;
+        }
+        if id == IDC_DLG_OPT_SOUND_MASTER {
+            self.sync_sound_sub_controls();
+            return ModalSignal::Continue;
+        }
+        if id == IDC_DLG_OPT_RESET {
+            self.apply_defaults();
             return ModalSignal::Continue;
         }
         if id == IDOK as usize {
@@ -192,7 +305,7 @@ pub(crate) fn show_options_dialog(
         parent,
         "オプション設定 - ZeroHop",
         520,
-        604,
+        626,
         dpi,
         |dlg, hinst, ui_font, _| {
             let s = |v| scale_dpi(v, dpi);
@@ -414,9 +527,18 @@ pub(crate) fn show_options_dialog(
                 ui_font,
                 IDC_DLG_OPT_ERR,
                 "",
-                (s(16), s(486), s(472), s(20)),
+                (s(16), s(486), s(472), s(38)),
             );
 
+            let _btn_reset = create_button(
+                dlg,
+                hinst,
+                ui_font,
+                IDC_DLG_OPT_RESET,
+                "既定値に戻す(&D)",
+                false,
+                (s(16), s(540), s(156), s(30)),
+            );
             let _btn_ok = create_button(
                 dlg,
                 hinst,
@@ -424,7 +546,7 @@ pub(crate) fn show_options_dialog(
                 IDOK as usize,
                 "保存(&O)",
                 true,
-                (s(278), s(520), s(100), s(30)),
+                (s(278), s(540), s(100), s(30)),
             );
             let _btn_cancel = create_button(
                 dlg,
@@ -433,31 +555,31 @@ pub(crate) fn show_options_dialog(
                 IDCANCEL as usize,
                 "キャンセル",
                 false,
-                (s(388), s(520), s(100), s(30)),
+                (s(388), s(540), s(100), s(30)),
             );
 
-            (
-                OptionsHandler {
-                    current_cfg: cfg_clone,
-                    nics,
-                    hwnd_nic,
-                    hwnd_udp,
-                    hwnd_tcp,
-                    hwnd_mem,
-                    hwnd_away,
-                    hwnd_lock_logout,
-                    hwnd_sound_master,
-                    hwnd_sound_login,
-                    hwnd_sound_peer,
-                    hwnd_sound_msg,
-                    hwnd_send_enter,
-                    hwnd_hide_preview,
-                    hwnd_uia_announce,
-                    hwnd_err,
-                    result: None,
-                },
+            let handler = OptionsHandler {
+                current_cfg: cfg_clone,
+                nics,
                 hwnd_nic,
-            )
+                hwnd_udp,
+                hwnd_tcp,
+                hwnd_mem,
+                hwnd_away,
+                hwnd_lock_logout,
+                hwnd_sound_master,
+                hwnd_sound_login,
+                hwnd_sound_peer,
+                hwnd_sound_msg,
+                hwnd_send_enter,
+                hwnd_hide_preview,
+                hwnd_uia_announce,
+                hwnd_err,
+                result: None,
+            };
+            handler.sync_sound_sub_controls();
+            handler.update_port_warning_or_clear();
+            (handler, hwnd_nic)
         },
     );
     res.result
@@ -496,5 +618,15 @@ mod tests {
             resolve_nic_selection_ip(&nics, Some("10.0.0.5"), 2),
             Some("10.0.0.5".to_string())
         );
+    }
+
+    #[test]
+    fn check_port_warnings_flags_well_known_ports_only() {
+        assert_eq!(check_port_warnings(45100, 45101), None);
+        assert_eq!(check_port_warnings(1024, 1024), None);
+        assert!(check_port_warnings(80, 45101).unwrap().contains("UDP"));
+        assert!(check_port_warnings(45100, 443).unwrap().contains("TCP"));
+        assert!(check_port_warnings(53, 80).unwrap().contains("UDP/TCP"));
+        assert_eq!(check_port_warnings(0, 45101), None);
     }
 }

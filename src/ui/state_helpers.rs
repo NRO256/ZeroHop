@@ -22,6 +22,7 @@ use zerohop::storage::paths::AppPaths;
 
 use super::sound::SoundController;
 use super::theme::ThemeResources;
+use super::uia_notify::UiaAlertLimiter;
 
 pub(crate) struct UiHandles {
     pub hmenu_main: HMENU,
@@ -197,6 +198,10 @@ pub(crate) struct UiState {
     pub logout_initiated_while_locked: bool,
     pub pending_delivery_sync: bool,
     pub delivery_debounce_timer_active: bool,
+    pub lv_contended_timer_active: bool,
+    pub last_peer_list_labels: Vec<String>,
+    pub last_peer_list_sel: Option<usize>,
+    pub uia_alert_limiter: UiaAlertLimiter,
     pub pending_reply: Option<ReplyReference>,
 }
 
@@ -238,6 +243,12 @@ impl UiState {
         self.logout_initiated_while_locked = false;
         self.pending_delivery_sync = false;
         self.delivery_debounce_timer_active = false;
+        self.lv_contended_timer_active = false;
+        for mut lbl in self.last_peer_list_labels.drain(..) {
+            lbl.zeroize();
+        }
+        self.last_peer_list_sel = None;
+        self.uia_alert_limiter.clear();
         self.pending_reply = None;
     }
 }

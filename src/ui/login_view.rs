@@ -375,7 +375,7 @@ pub(crate) fn submit_login() {
         with_ui(|handles| {
             set_login_status_message(
                 handles,
-                "パスワードは8文字以上を入力してください（12文字以上・英数記号混在を推奨）",
+                "パスワードは8文字以上を入力してください（12文字以上・英数記号混在を推奨）。",
             );
             focus_control(handles.login_pass_edit);
         });

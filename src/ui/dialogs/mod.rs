@@ -48,10 +48,29 @@ pub(crate) use options::show_options_dialog;
 pub(crate) use search::show_search_dialog;
 
 const MODAL_CLASS_NAME: &str = "ZeroHopModalDialogClass";
+const CLIPBOARD_OPEN_MAX_ATTEMPTS: usize = 3;
+const CLIPBOARD_OPEN_RETRY_DELAY_MS: u64 = 15;
 
 const IDC_DLG_INFO_BODY: usize = 4401;
 const IDC_DLG_INFO_COPY: usize = 4402;
 const IDC_DLG_INFO_STATUS: usize = 4403;
+
+fn retry_open_clipboard_with(
+    max_attempts: usize,
+    delay: std::time::Duration,
+    mut try_open: impl FnMut() -> bool,
+) -> bool {
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        if try_open() {
+            return true;
+        }
+        if attempt + 1 < attempts && !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+    }
+    false
+}
 
 pub(crate) fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
     let mut wide = to_wide(text);
@@ -72,7 +91,12 @@ pub(crate) fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
         wide.zeroize();
         GlobalUnlock(hmem);
 
-        if OpenClipboard(hwnd) == 0 {
+        let opened = retry_open_clipboard_with(
+            CLIPBOARD_OPEN_MAX_ATTEMPTS,
+            std::time::Duration::from_millis(CLIPBOARD_OPEN_RETRY_DELAY_MS),
+            || OpenClipboard(hwnd) != 0,
+        );
+        if !opened {
             GlobalFree(hmem);
             return false;
         }
@@ -653,9 +677,10 @@ pub(crate) fn show_shortcuts_dialog(parent: HWND, dpi: u32) {
   Enter                : ログインまたは画面ロック解除を実行\n\
   Tab / Shift + Tab    : 入力欄・表示切替・ボタンを移動\n\
 \n\
-[会話一覧・入力欄]\n\
+[会話一覧・入力欄・検索]\n\
   上下矢印キー         : 会話メッセージ行または接続先を選択\n\
   Enter（会話一覧上）  : 選択メッセージの全文詳細ダイアログを開く（コピー・再送可）\n\
+  Enter（検索結果上）  : 選択した検索結果メッセージへ即座にジャンプ\n\
   Shift+F10 / Apps / 右クリック : 会話一覧・接続先一覧のコンテキストメニューを開く\n\
   Esc（詳細画面上）    : 詳細ダイアログを閉じて直前選択行へフォーカス復帰\n\
   Esc（入力欄・返信中）: 返信先指定を解除\n\
@@ -813,4 +838,35 @@ pub(crate) fn confirm_file_offer_dialog(
         )
     };
     ret == IDYES
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::retry_open_clipboard_with;
+
+    #[test]
+    fn retry_open_clipboard_with_succeeds_immediately_and_after_transient_locks() {
+        let mut calls = 0usize;
+        assert!(retry_open_clipboard_with(3, Duration::ZERO, || {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 1);
+
+        let mut calls2 = 0usize;
+        assert!(retry_open_clipboard_with(3, Duration::ZERO, || {
+            calls2 += 1;
+            calls2 == 3
+        }));
+        assert_eq!(calls2, 3);
+
+        let mut calls3 = 0usize;
+        assert!(!retry_open_clipboard_with(3, Duration::ZERO, || {
+            calls3 += 1;
+            false
+        }));
+        assert_eq!(calls3, 3);
+    }
 }

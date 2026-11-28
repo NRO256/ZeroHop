@@ -252,7 +252,10 @@ pub(crate) fn export_current_chat_log(hwnd_parent: HWND) {
         drop(text);
         Some(match write_res {
             Ok(()) => format!("会話ログを保存しました: {}", path.display()),
-            Err(err) => format!("会話ログの保存に失敗しました: {err}"),
+            Err(err) => format!(
+                "会話ログの保存に失敗しました。{}",
+                zerohop::network::format_user_friendly_io_error(&err)
+            ),
         })
     } else {
         None

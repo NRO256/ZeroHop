@@ -14,13 +14,13 @@ use crate::domain::validation::{
     validate_and_normalize_display_name, validate_identifier, validate_manual_peer_endpoint,
     validate_port,
 };
-use crate::network::current_unix_timestamp;
 use crate::network::nic::resolve_active_nic_from_str;
 use crate::network::tcp_transport::send_tcp_control_frame;
 use crate::network::udp_discovery::{
     UdpDatagramContext, UdpProcessOutcome, normalize_ip, process_udp_datagram,
     send_encrypted_beacon,
 };
+use crate::network::{current_unix_timestamp, format_user_friendly_network_error};
 
 pub(super) struct InboundHelloArgs<'a> {
     pub(super) peer_ip: IpAddr,
@@ -526,7 +526,7 @@ impl Coordinator {
             emit_event(
                 &self.event_tx,
                 &self.wake_ui,
-                AppEvent::ErrorNotice("自分自身のアドレスは手動追加できません".to_string()),
+                AppEvent::ErrorNotice("自分自身のアドレスは手動追加できません。".to_string()),
             );
             return;
         }
@@ -603,7 +603,7 @@ impl Coordinator {
             tokio::select! {
                 _ = cancel.cancelled() => {},
                 res = send_tcp_control_frame(target_addr, &msg_key, &hello) => {
-                    let mapped = res.map_err(|e| e.to_string());
+                    let mapped = res.map_err(|e| format_user_friendly_network_error(&e));
                     let _ = tx.send(InternalMsg::ManualHelloFinished {
                         target_addr,
                         temp_id,

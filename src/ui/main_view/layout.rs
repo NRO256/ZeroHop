@@ -26,6 +26,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
+use zeroize::Zeroize;
+
 use zerohop::app::state::AppStateKind;
 
 use super::super::a11y::{focus_control, set_cue_banner};
@@ -420,6 +422,17 @@ pub(crate) fn remove_main_subclasses(handles: &UiHandles) {
     }
 }
 
+/// 仮想 ListView の実効内側幅から 4 列（送信者・メッセージ・時刻・状態）の列幅を算出する。
+pub(crate) fn compute_chat_list_column_widths(effective_w: i32, dpi: u32) -> [i32; 4] {
+    let s = |v| scale_dpi(v, dpi);
+    let col0 = s(108);
+    let col2 = s(76);
+    let col3 = s(112);
+    let min_col1 = s(140);
+    let col1 = (effective_w - col0 - col2 - col3).max(min_col1);
+    [col0, col1, col2, col3]
+}
+
 pub(crate) fn layout_main_controls(handles: &UiHandles, client_w: i32, client_h: i32, dpi: u32) {
     let s = |v| scale_dpi(v, dpi);
     let pad = s(10);
@@ -525,14 +538,24 @@ pub(crate) fn layout_main_controls(handles: &UiHandles, client_w: i32, client_h:
             1,
         );
 
-        let col0 = s(108);
-        let col2 = s(76);
-        let col3 = s(112);
-        let col1 = (right_w - col0 - col2 - col3 - s(24)).max(s(140));
-        SendMessageW(handles.main_chat_list, LVM_SETCOLUMNWIDTH, 0, col0 as isize);
-        SendMessageW(handles.main_chat_list, LVM_SETCOLUMNWIDTH, 1, col1 as isize);
-        SendMessageW(handles.main_chat_list, LVM_SETCOLUMNWIDTH, 2, col2 as isize);
-        SendMessageW(handles.main_chat_list, LVM_SETCOLUMNWIDTH, 3, col3 as isize);
+        let mut lv_rc: RECT = std::mem::zeroed();
+        let has_vscroll =
+            (GetWindowLongPtrW(handles.main_chat_list, GWL_STYLE) as u32 & WS_VSCROLL) != 0;
+        let effective_w = if GetClientRect(handles.main_chat_list, &raw mut lv_rc) != 0 {
+            let cw = lv_rc.right - lv_rc.left;
+            if has_vscroll { cw } else { cw - s(18) }
+        } else {
+            right_w - s(24)
+        };
+        let cols = compute_chat_list_column_widths(effective_w, dpi);
+        for (idx, width) in cols.into_iter().enumerate() {
+            SendMessageW(
+                handles.main_chat_list,
+                LVM_SETCOLUMNWIDTH,
+                idx,
+                width as isize,
+            );
+        }
     }
 }
 
@@ -604,6 +627,10 @@ pub(crate) fn extract_clear_main_args(
 ) -> ClearMainControlsArgs {
     state.last_lv_count = 0;
     state.notice_text.clear();
+    for mut lbl in state.last_peer_list_labels.drain(..) {
+        lbl.zeroize();
+    }
+    state.last_peer_list_sel = None;
     ClearMainControlsArgs {
         peer_list: handles.main_peer_list,
         thread_header: handles.main_thread_header,
@@ -634,5 +661,26 @@ pub(crate) fn apply_clear_main_controls(args: ClearMainControlsArgs) {
             let w = to_wide(part);
             SendMessageW(args.statusbar, SB_SETTEXTW, idx, w.as_ptr() as LPARAM);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_chat_list_column_widths;
+
+    #[test]
+    fn compute_chat_list_column_widths_expands_message_col_and_respects_min() {
+        let std_cols = compute_chat_list_column_widths(700, 96);
+        assert_eq!(std_cols, [108, 404, 76, 112]);
+        assert_eq!(std_cols.iter().sum::<i32>(), 700);
+
+        // 極小幅でもメッセージ列は最小幅 140px 以上を維持
+        let narrow = compute_chat_list_column_widths(300, 96);
+        assert_eq!(narrow, [108, 140, 76, 112]);
+
+        // 150% DPI (144) スケーリング確認
+        let hidpi = compute_chat_list_column_widths(1050, 144);
+        assert_eq!(hidpi, [162, 606, 114, 168]);
+        assert_eq!(hidpi.iter().sum::<i32>(), 1050);
     }
 }

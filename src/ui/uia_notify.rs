@@ -1,14 +1,81 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, S_OK, SysAllocString, SysFreeString};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
+use zeroize::Zeroize;
 
 const NOTIFICATION_KIND_ACTION_COMPLETED: i32 = 4;
 const NOTIFICATION_PROCESSING_MOST_RECENT: i32 = 3;
 const MAX_ANNOUNCE_CHARS: usize = 300;
+const ALERT_MIN_INTERVAL_MS: u64 = 1_500;
+const ALERT_DEDUP_INTERVAL_MS: u64 = 5_000;
+
+/// 重要エラー・警告・転送結果の UIA 通知が短時間に連続・重複発火するのを抑止するレート制限器。
+pub(crate) struct UiaAlertLimiter {
+    min_interval: Duration,
+    dedup_interval: Duration,
+    last_announced_at: Option<Instant>,
+    last_text: String,
+}
+
+impl UiaAlertLimiter {
+    pub(crate) fn new() -> Self {
+        Self::with_intervals(
+            Duration::from_millis(ALERT_MIN_INTERVAL_MS),
+            Duration::from_millis(ALERT_DEDUP_INTERVAL_MS),
+        )
+    }
+
+    pub(crate) fn with_intervals(min_interval: Duration, dedup_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            dedup_interval,
+            last_announced_at: None,
+            last_text: String::new(),
+        }
+    }
+
+    pub(crate) fn should_announce(&mut self, text: &str, now: Instant) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(prev) = self.last_announced_at {
+            let elapsed = now.saturating_duration_since(prev);
+            if elapsed < self.min_interval {
+                return false;
+            }
+            if self.last_text == trimmed && elapsed < self.dedup_interval {
+                return false;
+            }
+        }
+        self.last_announced_at = Some(now);
+        self.last_text.zeroize();
+        self.last_text = trimmed.to_string();
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.last_announced_at = None;
+        self.last_text.zeroize();
+    }
+}
+
+impl Default for UiaAlertLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for UiaAlertLimiter {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
 
 type UiaClientsAreListeningFn = unsafe extern "system" fn() -> i32;
 type UiaHostProviderFromHwndFn =
@@ -119,7 +186,7 @@ fn format_announcement_text(text: &str) -> String {
     normalized.trim().to_string()
 }
 
-pub(crate) fn announce_uia_notification(hwnd: HWND, text: &str) {
+fn announce_uia_with_activity(hwnd: HWND, text: &str, activity_id_str: &str) {
     if hwnd.is_null() {
         return;
     }
@@ -143,7 +210,7 @@ pub(crate) fn announce_uia_notification(hwnd: HWND, text: &str) {
         let Some(display) = Bstr::new(&clean) else {
             return;
         };
-        let Some(activity_id) = Bstr::new("ZeroHop.IncomingMessage") else {
+        let Some(activity_id) = Bstr::new(activity_id_str) else {
             return;
         };
         let _ = (api.raise_notification_event)(
@@ -154,6 +221,14 @@ pub(crate) fn announce_uia_notification(hwnd: HWND, text: &str) {
             activity_id.0,
         );
     }
+}
+
+pub(crate) fn announce_uia_notification(hwnd: HWND, text: &str) {
+    announce_uia_with_activity(hwnd, text, "ZeroHop.IncomingMessage");
+}
+
+pub(crate) fn announce_uia_alert(hwnd: HWND, text: &str) {
+    announce_uia_with_activity(hwnd, text, "ZeroHop.ImportantAlert");
 }
 
 #[cfg(test)]
@@ -176,5 +251,30 @@ mod tests {
     fn announce_uia_notification_noop_on_null_hwnd_or_empty() {
         announce_uia_notification(std::ptr::null_mut(), "test");
         announce_uia_notification(std::ptr::null_mut(), "");
+        announce_uia_alert(std::ptr::null_mut(), "alert");
+    }
+
+    #[test]
+    fn uia_alert_limiter_enforces_cooldown_dedup_and_clear() {
+        let mut limiter = UiaAlertLimiter::with_intervals(
+            Duration::from_millis(1000),
+            Duration::from_millis(5000),
+        );
+        let t0 = Instant::now();
+
+        assert!(!limiter.should_announce("   ", t0));
+        assert!(limiter.should_announce("警告A", t0));
+        // クールダウン中は別文言でも抑止
+        assert!(!limiter.should_announce("警告B", t0 + Duration::from_millis(500)));
+        // クールダウン経過後は別文言を許可
+        assert!(limiter.should_announce("警告B", t0 + Duration::from_millis(1200)));
+        // 同一文言は重複抑止ウィンドウ内なら抑止
+        assert!(!limiter.should_announce("警告B", t0 + Duration::from_millis(3000)));
+        // 重複抑止ウィンドウ経過後は再通知可能
+        assert!(limiter.should_announce("警告B", t0 + Duration::from_millis(6500)));
+
+        limiter.clear();
+        assert!(limiter.last_text.is_empty());
+        assert!(limiter.should_announce("警告B", t0 + Duration::from_millis(6600)));
     }
 }

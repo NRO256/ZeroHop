@@ -20,11 +20,11 @@ use crate::domain::validation::{
     contains_mention, sanitize_reply_reference, validate_and_normalize_display_name,
     validate_chat_body, validate_identifier, validate_received_chat_body,
 };
-use crate::network::current_unix_timestamp;
 use crate::network::tcp_transport::{
     InboundTcpMessage, TCP_FALLBACK_PORT_START, send_broadcast_control, send_tcp_control_frame,
 };
 use crate::network::udp_discovery::normalize_ip;
+use crate::network::{current_unix_timestamp, format_user_friendly_network_error};
 
 const MAX_PENDING_EARLY_DELETES: usize = 512;
 
@@ -624,7 +624,7 @@ impl Coordinator {
                     emit_event(
                         &self.event_tx,
                         &self.wake_ui,
-                        AppEvent::ErrorNotice("指定した送信先ピアが見つかりません".to_string()),
+                        AppEvent::ErrorNotice("指定した送信先ピアが見つかりません。".to_string()),
                     );
                     return;
                 };
@@ -688,7 +688,7 @@ impl Coordinator {
                             let _ = tx.send(InternalMsg::DirectSendFinished {
                                 thread,
                                 message_id,
-                                result: res.map_err(|e| e.to_string()),
+                                result: res.map_err(|e| format_user_friendly_network_error(&e)),
                             }).await;
                         }
                     }
@@ -768,7 +768,9 @@ impl Coordinator {
                         results = send_broadcast_control(targets, msg_key, payload) => {
                             let failures = results
                                 .into_iter()
-                                .filter_map(|(pid, r)| r.err().map(|e| (pid, e.to_string())))
+                                .filter_map(|(pid, r)| {
+                                    r.err().map(|e| (pid, format_user_friendly_network_error(&e)))
+                                })
                                 .collect();
                             let _ = tx.send(InternalMsg::BroadcastSendFinished {
                                 thread,
@@ -825,7 +827,7 @@ impl Coordinator {
                     emit_event(
                         &self.event_tx,
                         &self.wake_ui,
-                        AppEvent::ErrorNotice("再送先のピアが見つかりません".to_string()),
+                        AppEvent::ErrorNotice("再送先のピアが見つかりません。".to_string()),
                     );
                     return;
                 };
@@ -868,7 +870,7 @@ impl Coordinator {
                             let _ = tx.send(InternalMsg::DirectSendFinished {
                                 thread,
                                 message_id,
-                                result: res.map_err(|e| e.to_string()),
+                                result: res.map_err(|e| format_user_friendly_network_error(&e)),
                             }).await;
                         }
                     }
@@ -933,7 +935,9 @@ impl Coordinator {
                         results = send_broadcast_control(targets, msg_key, payload) => {
                             let failures = results
                                 .into_iter()
-                                .filter_map(|(pid, r)| r.err().map(|e| (pid, e.to_string())))
+                                .filter_map(|(pid, r)| {
+                                    r.err().map(|e| (pid, format_user_friendly_network_error(&e)))
+                                })
                                 .collect();
                             let _ = tx.send(InternalMsg::BroadcastSendFinished {
                                 thread,

@@ -11,36 +11,38 @@ pub const MAX_IDENTIFIER_BYTES: usize = 64;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ValidationError {
-    #[error("表示名を入力してください")]
+    #[error("表示名を入力してください。")]
     EmptyDisplayName,
-    #[error("表示名は{max_chars}文字以内で入力してください（現在{actual_chars}文字）")]
+    #[error("表示名は{max_chars}文字以内で入力してください（現在{actual_chars}文字）。")]
     DisplayNameTooLong {
         max_chars: usize,
         actual_chars: usize,
     },
-    #[error("パスワードは{min_chars}文字以上を入力してください（現在{actual_chars}文字）")]
+    #[error("パスワードは{min_chars}文字以上を入力してください（現在{actual_chars}文字）。")]
     PasswordTooShort {
         min_chars: usize,
         actual_chars: usize,
     },
-    #[error("メッセージ本文を入力してください")]
+    #[error("メッセージ本文を入力してください。")]
     EmptyChatBody,
-    #[error("メッセージ本文は{max_bytes}バイト以内で入力してください（現在{actual_bytes}バイト）")]
+    #[error(
+        "メッセージ本文は{max_bytes}バイト以内で入力してください（現在{actual_bytes}バイト）。"
+    )]
     ChatBodyTooLong {
         max_bytes: usize,
         actual_bytes: usize,
     },
-    #[error("識別子の形式または長さが不正です")]
+    #[error("識別子の形式または長さが不正です。")]
     InvalidIdentifier,
-    #[error("ポート番号は1から65535の範囲で指定してください")]
+    #[error("ポート番号は1から65535の範囲で指定してください。")]
     InvalidPort,
-    #[error("有効なIPアドレス（IPv4またはIPv6）を指定してください")]
+    #[error("有効なIPアドレス（IPv4またはIPv6）を指定してください。")]
     InvalidPeerAddress,
-    #[error("有効なファイル名を指定してください")]
+    #[error("有効なファイル名を指定してください。")]
     InvalidFilename,
-    #[error("ファイルサイズは1バイト以上50 MiB以下である必要があります")]
+    #[error("ファイルサイズは1バイト以上50 MiB以下である必要があります。")]
     InvalidFileSize,
-    #[error("SHA-256チェックサムの形式が不正です")]
+    #[error("SHA-256チェックサムの形式が不正です。")]
     InvalidSha256,
 }
 

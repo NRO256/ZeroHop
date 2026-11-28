@@ -34,6 +34,28 @@ pub enum TransferStoreError {
     ChecksumMismatch,
 }
 
+/// `TransferStoreError` を原因と推奨対処アクション付きの日本語メッセージへ変換する。
+pub fn format_user_friendly_transfer_error(err: &TransferStoreError) -> String {
+    match err {
+        TransferStoreError::Io(io_err) => crate::network::format_user_friendly_io_error(io_err),
+        TransferStoreError::InvalidTransferId => {
+            "ファイル転送の識別子が不正なため処理を中止しました。".to_string()
+        }
+        TransferStoreError::InvalidFileSize => {
+            "送信・受信できるファイルサイズは 1 バイト以上 50 MiB 以下です。別のファイルをお選びください。".to_string()
+        }
+        TransferStoreError::InvalidChunk => {
+            "受信したファイルデータの順序または形式が不正なため中断しました。再度送信をお試しください。".to_string()
+        }
+        TransferStoreError::CryptoFailed => {
+            "一時ファイルの暗号化または復号に失敗しました。再度送信をお試しください。".to_string()
+        }
+        TransferStoreError::ChecksumMismatch => {
+            "受信ファイルの整合性検証（サイズまたはSHA-256）に失敗しました。保存は行われていません。再度送信をお試しください。".to_string()
+        }
+    }
+}
+
 fn chunk_aad(transfer_id: &str, chunk_index: u64) -> Vec<u8> {
     let mut aad = Vec::with_capacity(transfer_id.len() + 8);
     aad.extend_from_slice(transfer_id.as_bytes());
@@ -491,5 +513,20 @@ mod tests {
         );
         assert!(!base.join(".zhop_recv_tr-preserve.tmp").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn transfer_error_formatter_returns_actionable_japanese() {
+        let chk = format_user_friendly_transfer_error(&TransferStoreError::ChecksumMismatch);
+        assert!(chk.contains("SHA-256"));
+        assert!(chk.ends_with('。'));
+
+        let io_err = TransferStoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "disk full",
+        ));
+        let msg = format_user_friendly_transfer_error(&io_err);
+        assert!(msg.contains("空き容量"));
+        assert!(!msg.contains("disk full"));
     }
 }

@@ -15,12 +15,14 @@ use crate::domain::validation::{
     sanitize_filename, validate_file_size, validate_identifier, validate_sha256_hex,
     validate_transfer_id,
 };
-use crate::network::current_unix_timestamp;
 use crate::network::tcp_transport::{
     FileChunkSendParams, InboundTcpFileChunk, send_file_chunks_stream, send_tcp_control_frame,
 };
 use crate::network::udp_discovery::normalize_ip;
-use crate::storage::transfer_store::{EncryptedTransferTempFile, compute_file_sha256_streaming};
+use crate::network::{current_unix_timestamp, format_user_friendly_network_error};
+use crate::storage::transfer_store::{
+    EncryptedTransferTempFile, compute_file_sha256_streaming, format_user_friendly_transfer_error,
+};
 
 const MAX_PENDING_FILE_OFFERS: usize = 16;
 const MAX_CONCURRENT_FILE_TRANSFERS: usize = 4;
@@ -167,13 +169,13 @@ impl Coordinator {
         };
         if active.outbound_transfers.len() >= MAX_CONCURRENT_FILE_TRANSFERS {
             self.emit(AppEvent::ErrorNotice(
-                "同時に送信できるファイル転送数の上限に達しています".to_string(),
+                "同時に送信できるファイル転送数の上限に達しています。完了または中止後に再度お試しください。".to_string(),
             ));
             return;
         }
         let Some(peer) = active.peers.get(&peer_id).filter(|p| p.is_online) else {
             self.emit(AppEvent::ErrorNotice(
-                "相手がオフラインまたは見つからないためファイルを送信できません".to_string(),
+                "相手がオフラインまたは見つからないためファイルを送信できません。".to_string(),
             ));
             return;
         };
@@ -198,10 +200,16 @@ impl Coordinator {
         let tx = internal_tx.clone();
         active.outbound_tasks.spawn(async move {
             let hash_res = tokio::task::spawn_blocking(move || {
-                compute_file_sha256_streaming(&file_path).map_err(|e| e.to_string())
+                compute_file_sha256_streaming(&file_path)
+                    .map_err(|e| format_user_friendly_transfer_error(&e))
             })
             .await
-            .unwrap_or_else(|e| Err(format!("ファイル読込タスクエラー: {e}")));
+            .unwrap_or_else(|_| {
+                Err(
+                    "送信ファイルの読み込み準備中に問題が発生しました。ファイルが開ける状態か確認のうえ再度お試しください。"
+                        .to_string(),
+                )
+            });
 
             tokio::select! {
                 _ = cancel_token.cancelled() => {},
@@ -262,7 +270,7 @@ impl Coordinator {
             tokio::select! {
                 _ = cancel_token.cancelled() => {},
                 res = send_tcp_control_frame(peer_addr, &msg_key, &payload) => {
-                    let mapped = res.map_err(|e| e.to_string());
+                    let mapped = res.map_err(|e| format_user_friendly_network_error(&e));
                     let _ = tx
                         .send(InternalMsg::FileOfferSendFinished {
                             transfer_id: tid,
@@ -291,7 +299,7 @@ impl Coordinator {
                     filename: String::new(),
                     is_sending: false,
                     ok: false,
-                    message: "送信側によりすでに取り消されているため受信できません".to_string(),
+                    message: "送信側によりすでに取り消されているため受信できません。".to_string(),
                 });
             }
             return;
@@ -301,7 +309,10 @@ impl Coordinator {
         let mut create_err: Option<String> = None;
         if accept && let Some(dest_path) = save_path {
             if active.active_inbound_transfers.len() >= MAX_CONCURRENT_FILE_TRANSFERS {
-                create_err = Some("同時に受信できるファイル転送数の上限に達しています".to_string());
+                create_err = Some(
+                    "同時に受信できるファイル転送数の上限に達しています。完了または中止後に再度お試しください。"
+                        .to_string(),
+                );
             } else {
                 match EncryptedTransferTempFile::create(&self.options.paths, &transfer_id) {
                     Ok(temp_file) => {
@@ -321,7 +332,10 @@ impl Coordinator {
                         accepted = true;
                     }
                     Err(err) => {
-                        create_err = Some(format!("暗号化一時ファイルの作成に失敗しました: {err}"));
+                        create_err = Some(format!(
+                            "受信用の暗号化一時ファイルを作成できませんでした。{}",
+                            format_user_friendly_transfer_error(&err)
+                        ));
                     }
                 }
             }
@@ -339,7 +353,7 @@ impl Coordinator {
                 filename: offer.filename,
                 is_sending: false,
                 ok: false,
-                message: "ファイルの受信を拒否しました".to_string(),
+                message: "ファイルの受信を拒否しました。".to_string(),
             });
         } else {
             self.emit(AppEvent::FileTransferProgress {
@@ -368,7 +382,7 @@ impl Coordinator {
                 filename: tr.filename,
                 is_sending: true,
                 ok: false,
-                message: "ファイル送信を中止しました".to_string(),
+                message: "ファイル送信を中止しました。".to_string(),
             });
             return;
         }
@@ -384,7 +398,7 @@ impl Coordinator {
                 filename,
                 is_sending: false,
                 ok: false,
-                message: "ファイル受信を中止しました".to_string(),
+                message: "ファイル受信を中止しました。".to_string(),
             });
         }
     }
@@ -542,7 +556,7 @@ impl Coordinator {
                         filename: removed.filename,
                         is_sending: true,
                         ok: false,
-                        message: "相手側によりファイル転送が中止されました".to_string(),
+                        message: "相手側によりファイル転送が中止されました。".to_string(),
                     });
                 }
             }
@@ -557,7 +571,7 @@ impl Coordinator {
                         filename,
                         is_sending: false,
                         ok: false,
-                        message: "送信側によりファイル転送が中止されました".to_string(),
+                        message: "送信側によりファイル転送が中止されました。".to_string(),
                     });
                 }
             }
@@ -569,7 +583,7 @@ impl Coordinator {
                         filename: removed.filename,
                         is_sending: false,
                         ok: false,
-                        message: "送信側によりファイル送信要求が取り消されました".to_string(),
+                        message: "送信側によりファイル送信要求が取り消されました。".to_string(),
                     });
                 }
             }
@@ -640,7 +654,7 @@ impl Coordinator {
                     filename: r.filename,
                     is_sending: true,
                     ok: false,
-                    message: "相手が受信を拒否しました".to_string(),
+                    message: "相手がファイルの受信を拒否しました。".to_string(),
                 });
             }
             return;
@@ -691,7 +705,7 @@ impl Coordinator {
                 progress_tx: prog_tx,
             })
             .await
-            .map_err(|e| e.to_string());
+            .map_err(|e| format_user_friendly_network_error(&e));
             let _ = tx_done
                 .send(InternalMsg::FileStreamSendFinished {
                     transfer_id: tid_done,
@@ -766,7 +780,7 @@ impl Coordinator {
                     filename: r.filename,
                     is_sending: false,
                     ok: false,
-                    message: "受信データが宣言サイズを超過したため中断しました".to_string(),
+                    message: "受信データが宣言サイズを超過したため中断しました。".to_string(),
                 });
             }
             return;
@@ -776,7 +790,10 @@ impl Coordinator {
         {
             let removed = active.active_inbound_transfers.remove(&transfer_id);
             if let Some(r) = removed {
-                let msg = format!("ファイル受信中にエラーが発生しました: {err}");
+                let msg = format!(
+                    "ファイル受信中にエラーが発生しました。{}",
+                    format_user_friendly_transfer_error(&err)
+                );
                 self.emit(AppEvent::FileTransferFinished {
                     transfer_id,
                     peer_id: r.peer_id,
@@ -810,10 +827,15 @@ impl Coordinator {
                             expected_size,
                             &expected_sha256_hex,
                         )
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| format_user_friendly_transfer_error(&e))
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("検証タスクエラー: {e}")));
+                .unwrap_or_else(|_| {
+                    Err(
+                        "受信ファイルの検証処理中に問題が発生しました。再度送信をお試しください。"
+                            .to_string(),
+                    )
+                });
 
                 tokio::select! {
                     _ = cancel.cancelled() => {},
@@ -865,7 +887,7 @@ impl Coordinator {
                     filename,
                     is_sending: false,
                     ok: true,
-                    message: "ファイルを受信・検証して保存しました".to_string(),
+                    message: "ファイルを受信・検証して保存しました。".to_string(),
                 });
             }
             Err(err_msg) => {
@@ -875,7 +897,7 @@ impl Coordinator {
                     filename,
                     is_sending: false,
                     ok: false,
-                    message: format!("ファイル検証に失敗しました: {err_msg}"),
+                    message: format!("ファイルの検証または保存に失敗しました。{err_msg}"),
                 });
             }
         }
@@ -914,7 +936,7 @@ impl Coordinator {
                 filename,
                 is_sending: false,
                 ok: false,
-                message: "送信側によりファイル転送が中断されました".to_string(),
+                message: "送信側によりファイル転送が中断されました。".to_string(),
             });
         }
     }
@@ -966,7 +988,7 @@ impl Coordinator {
                     filename: tr.filename,
                     is_sending: true,
                     ok: true,
-                    message: "ファイル送信が完了しました".to_string(),
+                    message: "ファイル送信が完了しました。".to_string(),
                 });
             }
             Err(reason) => {
@@ -976,7 +998,7 @@ impl Coordinator {
                     filename: tr.filename,
                     is_sending: true,
                     ok: false,
-                    message: format!("ファイル送信に失敗しました: {reason}"),
+                    message: format!("ファイル送信に失敗しました。{reason}"),
                 });
             }
         }

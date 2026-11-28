@@ -35,10 +35,10 @@ use super::state_helpers::{
     ActiveUiTransfer, PendingUiFileOffer, with_state, with_state_mut, with_ui_and_state_mut,
 };
 use super::transfer_ui::{process_pending_file_offers, sync_file_transfer_button};
-use super::uia_notify::announce_uia_notification;
+use super::uia_notify::{announce_uia_alert, announce_uia_notification};
 use super::{
-    DELIVERY_DEBOUNCE_MS, TIMER_DELIVERY_DEBOUNCE, WM_APP_TRAY_CALLBACK, format_bytes_human,
-    to_wide, write_utf16_buf,
+    DELIVERY_DEBOUNCE_MS, TIMER_DELIVERY_DEBOUNCE, TIMER_LV_CONTENDED_RETRY, WM_APP_TRAY_CALLBACK,
+    format_bytes_human, to_wide, write_utf16_buf,
 };
 
 const TRAY_ICON_ID: u32 = 1;
@@ -108,12 +108,20 @@ fn show_balloon_notification(hwnd: HWND, tray_icon_added: &mut bool, title: &str
     }
 }
 
-fn set_logged_in_notice(msg: &str) {
-    with_ui_and_state_mut(|handles, state| {
-        if state.app_state == AppStateKind::LoggedIn {
-            set_notice_text(handles, state, msg);
+fn set_logged_in_notice_and_announce(hwnd: HWND, msg: &str) {
+    let uia_text = with_ui_and_state_mut(|handles, state| {
+        if state.app_state != AppStateKind::LoggedIn {
+            return None;
         }
-    });
+        set_notice_text(handles, state, msg);
+        (state.config.uia_announce_incoming
+            && state.uia_alert_limiter.should_announce(msg, Instant::now()))
+        .then(|| msg.to_string())
+    })
+    .flatten();
+    if let Some(text) = uia_text {
+        announce_uia_alert(hwnd, &text);
+    }
 }
 
 fn handle_login_succeeded(
@@ -284,8 +292,10 @@ fn handle_screen_locked(hwnd: HWND) {
         state.locked_at = Some(Instant::now());
         state.auto_logout_sent = false;
         let kill_debounce = state.delivery_debounce_timer_active;
+        let kill_contended = state.lv_contended_timer_active;
         state.pending_delivery_sync = false;
         state.delivery_debounce_timer_active = false;
+        state.lv_contended_timer_active = false;
         remove_tray_icon(hwnd, &mut state.tray_icon_added);
         show_main_controls(handles, false);
         sync_menu_enabled_state(handles.hmenu_main, AppStateKind::Locked);
@@ -310,12 +320,18 @@ fn handle_screen_locked(hwnd: HWND) {
             },
             handles.lock_pass_edit,
             kill_debounce,
+            kill_contended,
         )
     });
-    if let Some((lv, focus_target, kill_debounce)) = post {
+    if let Some((lv, focus_target, kill_debounce, kill_contended)) = post {
         if kill_debounce {
             unsafe {
                 KillTimer(hwnd, TIMER_DELIVERY_DEBOUNCE);
+            }
+        }
+        if kill_contended {
+            unsafe {
+                KillTimer(hwnd, TIMER_LV_CONTENDED_RETRY);
             }
         }
         apply_virtual_listview_sync(lv);
@@ -466,8 +482,14 @@ fn handle_file_transfer_progress(
     });
 }
 
-fn handle_file_transfer_finished(transfer_id: String, filename: String, ok: bool, message: String) {
-    with_ui_and_state_mut(|handles, state| {
+fn handle_file_transfer_finished(
+    hwnd: HWND,
+    transfer_id: String,
+    filename: String,
+    ok: bool,
+    message: String,
+) {
+    let uia_text = with_ui_and_state_mut(|handles, state| {
         state
             .active_transfers
             .retain(|t| t.transfer_id != transfer_id);
@@ -483,8 +505,20 @@ fn handle_file_transfer_finished(transfer_id: String, filename: String, ok: bool
             };
             set_notice_text(handles, state, &text);
             sync_file_transfer_button(handles, state);
+            if state.config.uia_announce_incoming
+                && state
+                    .uia_alert_limiter
+                    .should_announce(&text, Instant::now())
+            {
+                return Some(text);
+            }
         }
-    });
+        None
+    })
+    .flatten();
+    if let Some(text) = uia_text {
+        announce_uia_alert(hwnd, &text);
+    }
 }
 
 fn prepare_session_teardown(
@@ -492,24 +526,31 @@ fn prepare_session_teardown(
     handles: &mut super::state_helpers::UiHandles,
     state: &mut super::state_helpers::UiState,
     next_state: AppStateKind,
-) -> (super::main_view::ClearMainControlsArgs, bool, bool) {
+) -> (super::main_view::ClearMainControlsArgs, bool, bool, bool) {
     let was_locked = state.app_state == AppStateKind::Locked || state.logout_initiated_while_locked;
     let kill_debounce = state.delivery_debounce_timer_active;
+    let kill_contended = state.lv_contended_timer_active;
     remove_tray_icon(hwnd, &mut state.tray_icon_added);
     state.app_state = next_state;
     let clear_args = extract_clear_main_args(handles, state);
     state.clear_session_fields();
-    (clear_args, was_locked, kill_debounce)
+    (clear_args, was_locked, kill_debounce, kill_contended)
 }
 
 fn apply_session_teardown_post(
     hwnd: HWND,
     clear_args: super::main_view::ClearMainControlsArgs,
     kill_debounce: bool,
+    kill_contended: bool,
 ) {
     if kill_debounce {
         unsafe {
             KillTimer(hwnd, TIMER_DELIVERY_DEBOUNCE);
+        }
+    }
+    if kill_contended {
+        unsafe {
+            KillTimer(hwnd, TIMER_LV_CONTENDED_RETRY);
         }
     }
     apply_clear_main_controls(clear_args);
@@ -517,7 +558,7 @@ fn apply_session_teardown_post(
 
 fn handle_logout_completed(hwnd: HWND) {
     let post = with_ui_and_state_mut(|handles, state| {
-        let (clear_args, was_locked, kill_debounce) =
+        let (clear_args, was_locked, kill_debounce, kill_contended) =
             prepare_session_teardown(hwnd, handles, state, AppStateKind::LoggedOut);
         play_sound_if_allowed(
             &mut state.sound,
@@ -539,10 +580,15 @@ fn handle_logout_completed(hwnd: HWND) {
         set_authenticating_ui(handles, false);
         reset_login_form(handles, false);
         state.last_focus = handles.login_name_edit;
-        (clear_args, handles.login_name_edit, kill_debounce)
+        (
+            clear_args,
+            handles.login_name_edit,
+            kill_debounce,
+            kill_contended,
+        )
     });
-    if let Some((clear_args, focus_target, kill_debounce)) = post {
-        apply_session_teardown_post(hwnd, clear_args, kill_debounce);
+    if let Some((clear_args, focus_target, kill_debounce, kill_contended)) = post {
+        apply_session_teardown_post(hwnd, clear_args, kill_debounce, kill_contended);
         focus_control(focus_target);
     }
 }
@@ -550,12 +596,12 @@ fn handle_logout_completed(hwnd: HWND) {
 fn handle_shutdown_ready(hwnd: HWND) {
     let exit_info = with_ui_and_state_mut(|handles, state| {
         let cfg = state.config.clone();
-        let (args, was_locked, kill_debounce) =
+        let (args, was_locked, kill_debounce, kill_contended) =
             prepare_session_teardown(hwnd, handles, state, AppStateKind::Exiting);
-        (args, cfg, was_locked, kill_debounce)
+        (args, cfg, was_locked, kill_debounce, kill_contended)
     });
-    if let Some((args, cfg, was_locked, kill_debounce)) = exit_info {
-        apply_session_teardown_post(hwnd, args, kill_debounce);
+    if let Some((args, cfg, was_locked, kill_debounce, kill_contended)) = exit_info {
+        apply_session_teardown_post(hwnd, args, kill_debounce, kill_contended);
         play_logout_on_exit_sync(&cfg, was_locked);
     }
     unsafe {
@@ -638,14 +684,19 @@ pub(crate) fn drain_app_events(hwnd: HWND) {
                 udp_port,
             } => {
                 with_ui_and_state_mut(|handles, state| {
-                    if state.app_state != AppStateKind::LoggedIn {
+                    if !matches!(
+                        state.app_state,
+                        AppStateKind::LoggedIn | AppStateKind::Locked
+                    ) {
                         return;
                     }
                     state.nic_info = nic_info;
                     state.tcp_port = tcp_port;
                     state.udp_port = udp_port;
-                    update_status_bar(handles, state);
-                    set_notice_text(handles, state, "ネットワークアダプタ情報を更新しました。");
+                    if state.app_state == AppStateKind::LoggedIn {
+                        update_status_bar(handles, state);
+                        set_notice_text(handles, state, "ネットワークアダプタ情報を更新しました。");
+                    }
                 });
             }
             AppEvent::StatusChanged(next_status) => {
@@ -658,27 +709,39 @@ pub(crate) fn drain_app_events(hwnd: HWND) {
                     update_status_bar(handles, state);
                 });
             }
-            AppEvent::KeyMismatchDetected { peer_ip } => set_logged_in_notice(&format!(
-                "【鍵不一致】{peer_ip} からの通信を復号できませんでした。ルームパスワードをご確認ください。"
-            )),
+            AppEvent::KeyMismatchDetected { peer_ip } => set_logged_in_notice_and_announce(
+                hwnd,
+                &format!(
+                    "【鍵不一致】{peer_ip} からの通信を復号できませんでした。同じルームパスワードを入力しているかご確認ください。"
+                ),
+            ),
             AppEvent::ClockSkewDetected {
                 peer_ip,
                 skew_seconds,
-            } => set_logged_in_notice(&format!(
-                "【時刻ズレ】{peer_ip} との時刻差が許容範囲（±5分）を超えています（差: {skew_seconds}秒）。PCの時計同期をご確認ください。"
-            )),
+            } => set_logged_in_notice_and_announce(
+                hwnd,
+                &format!(
+                    "【時刻ズレ】{peer_ip} との時刻差が許容範囲（±5分）を超えています（差: {skew_seconds}秒）。双方の PC の時刻が合っているかご確認ください。"
+                ),
+            ),
             AppEvent::ProtocolVersionMismatch {
                 peer_ip,
                 received_version,
-            } => set_logged_in_notice(&format!(
-                "【版数不一致】{peer_ip} から非互換プロトコル v{received_version} の通信を受信しました。"
-            )),
+            } => set_logged_in_notice_and_announce(
+                hwnd,
+                &format!(
+                    "【版数不一致】{peer_ip} から異なるプロトコルバージョン（v{received_version}）の通信を受信しました。双方の ZeroHop を同じバージョンへ揃えてください。"
+                ),
+            ),
             AppEvent::AdvertisedIpMismatch {
                 peer_ip,
                 advertised_ip,
-            } => set_logged_in_notice(&format!(
-                "【IP不一致警告】{peer_ip} からの Hello で異なる通知IP ({advertised_ip}) を検出したため破棄しました。ピアのNIC設定を確認してください。"
-            )),
+            } => set_logged_in_notice_and_announce(
+                hwnd,
+                &format!(
+                    "【IP不一致警告】{peer_ip} からの Hello で異なる通知IP ({advertised_ip}) を検出したため破棄しました。相手側の NIC 設定をご確認ください。"
+                ),
+            ),
             AppEvent::FileOfferReceived {
                 transfer_id,
                 peer_id: _,
@@ -727,15 +790,27 @@ pub(crate) fn drain_app_events(hwnd: HWND) {
                 is_sending: _,
                 ok,
                 message,
-            } => handle_file_transfer_finished(transfer_id, filename, ok, message),
+            } => handle_file_transfer_finished(hwnd, transfer_id, filename, ok, message),
             AppEvent::ErrorNotice(msg) => {
-                with_ui_and_state_mut(|handles, state| {
-                    if state.app_state == AppStateKind::LoggedIn {
+                let uia_text = with_ui_and_state_mut(|handles, state| match state.app_state {
+                    AppStateKind::LoggedIn => {
                         set_notice_text(handles, state, &msg);
-                    } else {
-                        set_login_status_message(handles, &msg);
+                        (state.config.uia_announce_incoming
+                            && state
+                                .uia_alert_limiter
+                                .should_announce(&msg, Instant::now()))
+                        .then(|| msg.clone())
                     }
-                });
+                    AppStateKind::LoggedOut | AppStateKind::Authenticating => {
+                        set_login_status_message(handles, &msg);
+                        None
+                    }
+                    AppStateKind::Locked | AppStateKind::LoggingOut | AppStateKind::Exiting => None,
+                })
+                .flatten();
+                if let Some(text) = uia_text {
+                    announce_uia_alert(hwnd, &text);
+                }
             }
             AppEvent::LogoutCompleted => handle_logout_completed(hwnd),
             AppEvent::ShutdownReady => handle_shutdown_ready(hwnd),

@@ -1,10 +1,12 @@
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CreateWindowExW, ES_AUTOHSCROLL, IDCANCEL, IDOK, LB_ADDSTRING, LB_GETCURSEL,
-    LB_RESETCONTENT, LBN_DBLCLK, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, SendMessageW, SetWindowTextW,
-    WM_SETFONT, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    LB_RESETCONTENT, LB_SETCURSEL, LBN_DBLCLK, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, SendMessageW,
+    SetWindowTextW, WM_SETFONT, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -84,13 +86,16 @@ impl SearchHandler {
                 let line_w = to_wide(&line);
                 SendMessageW(self.hwnd_list, LB_ADDSTRING, 0, line_w.as_ptr() as LPARAM);
             }
+            if !self.hits.is_empty() {
+                SendMessageW(self.hwnd_list, LB_SETCURSEL, 0, 0);
+            }
             let status_msg = if query.trim().is_empty() {
                 "検索キーワードを入力してください。".to_string()
             } else if self.hits.is_empty() {
                 "一致するメッセージは見つかりませんでした。".to_string()
             } else {
                 format!(
-                    "{} 件見つかりました（上下キーまたはダブルクリックで移動）。",
+                    "{} 件見つかりました（結果を選択して Enter またはダブルクリックで移動）。",
                     self.hits.len()
                 )
             };
@@ -127,7 +132,11 @@ impl Drop for SearchHandler {
 
 impl ModalHandler for SearchHandler {
     fn default_button_id(&self) -> i32 {
-        IDC_DLG_SEARCH_RUN as i32
+        if unsafe { GetFocus() } == self.hwnd_list {
+            IDC_DLG_SEARCH_JUMP as i32
+        } else {
+            IDC_DLG_SEARCH_RUN as i32
+        }
     }
 
     fn on_command(&mut self, _dlg: HWND, id: usize, code: u32) -> ModalSignal {
@@ -137,9 +146,16 @@ impl ModalHandler for SearchHandler {
         if code != BN_CLICKED && id != IDOK as usize && id != IDCANCEL as usize {
             return ModalSignal::Continue;
         }
-        if id == IDC_DLG_SEARCH_RUN || id == IDOK as usize {
+        if id == IDC_DLG_SEARCH_RUN {
             self.execute_search();
             ModalSignal::Continue
+        } else if id == IDOK as usize {
+            if unsafe { GetFocus() } == self.hwnd_list {
+                self.select_current_and_close()
+            } else {
+                self.execute_search();
+                ModalSignal::Continue
+            }
         } else if id == IDC_DLG_SEARCH_JUMP {
             self.select_current_and_close()
         } else if id == IDCANCEL as usize {

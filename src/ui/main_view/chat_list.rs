@@ -5,12 +5,14 @@ use std::ptr::null;
 use windows_sys::Win32::Foundation::LPARAM;
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::Controls::{
-    LVIF_TEXT, LVM_ENSUREVISIBLE, LVM_REDRAWITEMS, LVM_SETITEMCOUNT, LVSICF_NOSCROLL, NMLVDISPINFOW,
+    LVIF_TEXT, LVM_ENSUREVISIBLE, LVM_GETCOUNTPERPAGE, LVM_GETTOPINDEX, LVM_REDRAWITEMS,
+    LVM_SETITEMCOUNT, LVSICF_NOSCROLL, NMLVDISPINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetParent, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SendMessageW,
+    WM_SETREDRAW,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use zerohop::app::coordinator::TryReadMessage;
 use zerohop::app::state::AppStateKind;
@@ -26,6 +28,11 @@ use super::super::{
 use super::{
     LvSyncArgs, clear_unread_for_thread, sync_reply_bar, update_status_bar, update_thread_header,
 };
+
+/// 前回表示した接続先一覧ラベルと今回の一覧に差分があるかを判定する。
+pub(crate) fn peer_list_needs_rebuild(prev: &[String], next: &[String]) -> bool {
+    prev != next
+}
 
 pub(crate) fn refresh_peer_list(handles: &UiHandles, state: &mut UiState) -> bool {
     let migrated = resolve_migrated_thread(&state.active_thread, &state.peers);
@@ -46,34 +53,56 @@ pub(crate) fn refresh_peer_list(handles: &UiHandles, state: &mut UiState) -> boo
         p.unread_count = state.unread_by_peer.get(&p.peer_id).copied().unwrap_or(0);
     }
 
-    unsafe {
-        SendMessageW(handles.main_peer_list, LB_RESETCONTENT, 0, 0);
-        let broadcast_text = if state.broadcast_unread_count > 0 {
-            format!("全体チャット（全員） ({})", state.broadcast_unread_count)
-        } else {
-            "全体チャット（全員）".to_string()
-        };
-        let broadcast_label = to_wide(&broadcast_text);
-        SendMessageW(
-            handles.main_peer_list,
-            LB_ADDSTRING,
-            0,
-            broadcast_label.as_ptr() as LPARAM,
-        );
-        let mut sel_idx: usize = 0;
-        for (i, peer) in state.peers.iter().enumerate() {
-            let label_w = to_wide(&peer.format_list_label());
-            SendMessageW(
-                handles.main_peer_list,
-                LB_ADDSTRING,
-                0,
-                label_w.as_ptr() as LPARAM,
-            );
-            if state.active_thread == ThreadKey::Peer(peer.peer_id.clone()) {
-                sel_idx = i + 1;
-            }
+    let broadcast_text = if state.broadcast_unread_count > 0 {
+        format!("全体チャット（全員） ({})", state.broadcast_unread_count)
+    } else {
+        "全体チャット（全員）".to_string()
+    };
+    let mut new_labels = Vec::with_capacity(state.peers.len() + 1);
+    new_labels.push(broadcast_text);
+    let mut sel_idx: usize = 0;
+    for (i, peer) in state.peers.iter().enumerate() {
+        new_labels.push(peer.format_list_label());
+        if state.active_thread == ThreadKey::Peer(peer.peer_id.clone()) {
+            sel_idx = i + 1;
         }
-        SendMessageW(handles.main_peer_list, LB_SETCURSEL, sel_idx, 0);
+    }
+
+    let rebuild = peer_list_needs_rebuild(&state.last_peer_list_labels, &new_labels);
+    let sel_changed = state.last_peer_list_sel != Some(sel_idx);
+
+    if rebuild {
+        unsafe {
+            SendMessageW(handles.main_peer_list, WM_SETREDRAW, 0, 0);
+            SendMessageW(handles.main_peer_list, LB_RESETCONTENT, 0, 0);
+            for label in &new_labels {
+                let label_w = to_wide(label);
+                SendMessageW(
+                    handles.main_peer_list,
+                    LB_ADDSTRING,
+                    0,
+                    label_w.as_ptr() as LPARAM,
+                );
+            }
+            SendMessageW(handles.main_peer_list, LB_SETCURSEL, sel_idx, 0);
+            SendMessageW(handles.main_peer_list, WM_SETREDRAW, 1, 0);
+            let _ = InvalidateRect(handles.main_peer_list, null(), 1);
+        }
+        for mut old in state.last_peer_list_labels.drain(..) {
+            old.zeroize();
+        }
+        state.last_peer_list_labels = new_labels;
+        state.last_peer_list_sel = Some(sel_idx);
+    } else {
+        for mut unused in new_labels {
+            unused.zeroize();
+        }
+        if sel_changed {
+            unsafe {
+                SendMessageW(handles.main_peer_list, LB_SETCURSEL, sel_idx, 0);
+            }
+            state.last_peer_list_sel = Some(sel_idx);
+        }
     }
 
     update_thread_header(handles, state);
@@ -110,6 +139,30 @@ pub(crate) fn should_autoscroll_to_tail(
     prev_sel.is_none() || at_tail || prev_sel >= Some(new_count)
 }
 
+/// 仮想 ListView の現在可視範囲（末尾 +1 行余裕）の再描画範囲 `(first, last)` を算出する。
+pub(crate) fn compute_visible_redraw_range(
+    total_count: usize,
+    top_index: isize,
+    count_per_page: isize,
+) -> Option<(usize, usize)> {
+    if total_count == 0 {
+        return None;
+    }
+    let last_valid = total_count - 1;
+    let start = if top_index < 0 {
+        0
+    } else {
+        (top_index as usize).min(last_valid)
+    };
+    let visible = if count_per_page <= 0 {
+        1
+    } else {
+        count_per_page as usize
+    };
+    let end = start.saturating_add(visible).min(last_valid);
+    Some((start, end))
+}
+
 /// RefCell 借用解放後に呼び出し、同期 LVN_GETDISPINFOW 再入によるスキップを防止する。
 pub(crate) fn apply_virtual_listview_sync(args: LvSyncArgs) {
     if args.hwnd_lv.is_null() {
@@ -124,12 +177,6 @@ pub(crate) fn apply_virtual_listview_sync(args: LvSyncArgs) {
             LVSICF_NOSCROLL as isize,
         );
         if args.new_count > 0 {
-            SendMessageW(
-                args.hwnd_lv,
-                LVM_REDRAWITEMS,
-                0,
-                (args.new_count - 1) as isize,
-            );
             if should_autoscroll_to_tail(
                 args.prev_count,
                 args.new_count,
@@ -138,21 +185,27 @@ pub(crate) fn apply_virtual_listview_sync(args: LvSyncArgs) {
             ) {
                 SendMessageW(args.hwnd_lv, LVM_ENSUREVISIBLE, args.new_count - 1, 0);
             }
+            let top = SendMessageW(args.hwnd_lv, LVM_GETTOPINDEX, 0, 0);
+            let per_page = SendMessageW(args.hwnd_lv, LVM_GETCOUNTPERPAGE, 0, 0);
+            if let Some((first, last)) = compute_visible_redraw_range(args.new_count, top, per_page)
+            {
+                SendMessageW(args.hwnd_lv, LVM_REDRAWITEMS, first, last as isize);
+            }
         }
     }
 }
 
-pub(crate) fn handle_lv_getdispinfo(lparam: LPARAM, state: &UiState) {
+/// 仮想 ListView セル文字列を供給し、ロック競合 (`Contended`) の場合のみ `true` を返す。
+pub(crate) fn handle_lv_getdispinfo(lparam: LPARAM, state: &UiState) -> bool {
     if lparam == 0 {
-        return;
+        return false;
     }
     let di = unsafe { &mut *(lparam as *mut NMLVDISPINFOW) };
     if (di.item.mask & LVIF_TEXT) == 0 || di.item.iItem < 0 {
-        return;
+        return false;
     }
     let row = di.item.iItem as usize;
     let col = di.item.iSubItem;
-    let hwnd_lv = di.hdr.hwndFrom;
     match state
         .log_reader
         .try_with_message(&state.active_thread, row, |m| {
@@ -184,15 +237,17 @@ pub(crate) fn handle_lv_getdispinfo(lparam: LPARAM, state: &UiState) {
                 _ => String::new(),
             })
         }) {
-        TryReadMessage::Hit(text) => write_utf16_buf(di.item.pszText, di.item.cchTextMax, &text),
-        TryReadMessage::Empty => write_utf16_buf(di.item.pszText, di.item.cchTextMax, ""),
+        TryReadMessage::Hit(text) => {
+            write_utf16_buf(di.item.pszText, di.item.cchTextMax, &text);
+            false
+        }
+        TryReadMessage::Empty => {
+            write_utf16_buf(di.item.pszText, di.item.cchTextMax, "");
+            false
+        }
         TryReadMessage::Contended => {
             write_utf16_buf(di.item.pszText, di.item.cchTextMax, "");
-            if !hwnd_lv.is_null() {
-                unsafe {
-                    let _ = InvalidateRect(hwnd_lv, null(), 0);
-                }
-            }
+            true
         }
     }
 }
@@ -263,7 +318,7 @@ pub(crate) fn jump_to_search_hit(thread: ThreadKey, index: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::should_autoscroll_to_tail;
+    use super::{compute_visible_redraw_range, peer_list_needs_rebuild, should_autoscroll_to_tail};
 
     #[test]
     fn autoscroll_follows_tail_on_append_and_memory_eviction() {
@@ -280,5 +335,36 @@ mod tests {
         // 自動スクロール不許可・空スレッドは追従しない
         assert!(!should_autoscroll_to_tail(10, 11, None, false));
         assert!(!should_autoscroll_to_tail(5, 0, Some(4), true));
+    }
+
+    #[test]
+    fn compute_visible_redraw_range_clamps_to_viewport_and_bounds() {
+        assert_eq!(compute_visible_redraw_range(0, 0, 20), None);
+        assert_eq!(compute_visible_redraw_range(1, 0, 20), Some((0, 0)));
+        assert_eq!(compute_visible_redraw_range(100, 0, 20), Some((0, 20)));
+        assert_eq!(compute_visible_redraw_range(100, 50, 20), Some((50, 70)));
+        assert_eq!(compute_visible_redraw_range(100, 90, 20), Some((90, 99)));
+        assert_eq!(compute_visible_redraw_range(100, -5, 10), Some((0, 10)));
+        assert_eq!(compute_visible_redraw_range(100, 150, 10), Some((99, 99)));
+        assert_eq!(compute_visible_redraw_range(100, 10, 0), Some((10, 11)));
+    }
+
+    #[test]
+    fn peer_list_needs_rebuild_detects_exact_match_and_diffs() {
+        let a = vec![
+            "全体チャット（全員）".to_string(),
+            "Alice [オンライン] — a1".to_string(),
+        ];
+        let b = a.clone();
+        assert!(!peer_list_needs_rebuild(&a, &b));
+
+        let c = vec![
+            "全体チャット（全員）".to_string(),
+            "Alice [オンライン] (1) — a1".to_string(),
+        ];
+        assert!(peer_list_needs_rebuild(&a, &c));
+
+        let d = vec!["全体チャット（全員）".to_string()];
+        assert!(peer_list_needs_rebuild(&a, &d));
     }
 }

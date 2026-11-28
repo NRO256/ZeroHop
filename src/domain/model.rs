@@ -347,7 +347,7 @@ impl PeerView {
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum PeerRegistryError {
-    #[error("保持ピア上限に達しており、削除可能なオフラインピアがありません")]
+    #[error("保持ピア上限に達しており、削除可能なオフラインピアがありません。")]
     CapacityReached,
 }
 

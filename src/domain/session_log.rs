@@ -24,16 +24,73 @@ pub struct SearchHit {
 }
 
 fn summarize_preview(body: &str, max_chars: usize) -> String {
-    let single_line = Zeroizing::new(body.replace(['\r', '\n'], " "));
-    let mut out = String::new();
-    for (count, ch) in single_line.chars().enumerate() {
+    let mut out = String::with_capacity(max_chars.min(body.len()).saturating_add(3));
+    for (count, ch) in body.chars().enumerate() {
         if count >= max_chars {
             out.push_str("...");
             break;
         }
-        out.push(ch);
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            c => out.push(c),
+        }
     }
     out
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower_ascii: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower_ascii.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn message_matches_query(
+    msg: &InMemoryChatMessage,
+    needle_lower: &str,
+    needle_ascii: bool,
+) -> bool {
+    if needle_ascii {
+        return contains_ascii_case_insensitive(&msg.sender_name, needle_lower)
+            || contains_ascii_case_insensitive(&msg.body, needle_lower);
+    }
+    let sender_lower = Zeroizing::new(msg.sender_name.to_lowercase());
+    if sender_lower.contains(needle_lower) {
+        return true;
+    }
+    let body_lower = Zeroizing::new(msg.body.to_lowercase());
+    body_lower.contains(needle_lower)
+}
+
+fn collect_thread_hits(
+    thread: &ThreadKey,
+    queue: &VecDeque<StoredMessage>,
+    needle_lower: &str,
+    needle_ascii: bool,
+    hits: &mut Vec<(u64, SearchHit)>,
+) {
+    for (idx, stored) in queue.iter().enumerate() {
+        if stored.message.is_deleted {
+            continue;
+        }
+        if message_matches_query(&stored.message, needle_lower, needle_ascii) {
+            hits.push((
+                stored.seq,
+                SearchHit {
+                    thread: thread.clone(),
+                    index: idx,
+                    sender_name: stored.message.sender_name.clone(),
+                    timestamp: stored.message.timestamp,
+                    preview: summarize_preview(&stored.message.body, 80),
+                },
+            ));
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,59 +417,18 @@ impl SessionLog {
             return Vec::new();
         }
         let needle = Zeroizing::new(trimmed.to_lowercase());
+        let needle_ascii = needle.is_ascii();
         let mut hits: Vec<(u64, SearchHit)> = Vec::new();
 
         match thread_filter {
             Some(thread) => {
                 if let Some(queue) = self.threads.get(thread) {
-                    for (idx, stored) in queue.iter().enumerate() {
-                        if stored.message.is_deleted {
-                            continue;
-                        }
-                        let body_lower = Zeroizing::new(stored.message.body.to_lowercase());
-                        let sender_lower =
-                            Zeroizing::new(stored.message.sender_name.to_lowercase());
-                        if body_lower.contains(needle.as_str())
-                            || sender_lower.contains(needle.as_str())
-                        {
-                            hits.push((
-                                stored.seq,
-                                SearchHit {
-                                    thread: thread.clone(),
-                                    index: idx,
-                                    sender_name: stored.message.sender_name.clone(),
-                                    timestamp: stored.message.timestamp,
-                                    preview: summarize_preview(&stored.message.body, 80),
-                                },
-                            ));
-                        }
-                    }
+                    collect_thread_hits(thread, queue, needle.as_str(), needle_ascii, &mut hits);
                 }
             }
             None => {
                 for (thread, queue) in &self.threads {
-                    for (idx, stored) in queue.iter().enumerate() {
-                        if stored.message.is_deleted {
-                            continue;
-                        }
-                        let body_lower = Zeroizing::new(stored.message.body.to_lowercase());
-                        let sender_lower =
-                            Zeroizing::new(stored.message.sender_name.to_lowercase());
-                        if body_lower.contains(needle.as_str())
-                            || sender_lower.contains(needle.as_str())
-                        {
-                            hits.push((
-                                stored.seq,
-                                SearchHit {
-                                    thread: thread.clone(),
-                                    index: idx,
-                                    sender_name: stored.message.sender_name.clone(),
-                                    timestamp: stored.message.timestamp,
-                                    preview: summarize_preview(&stored.message.body, 80),
-                                },
-                            ));
-                        }
-                    }
+                    collect_thread_hits(thread, queue, needle.as_str(), needle_ascii, &mut hits);
                 }
             }
         }
@@ -678,5 +694,26 @@ mod tests {
             500
         );
         assert!(!log.refresh_message_timestamp(&ThreadKey::Broadcast, "missing", 600));
+    }
+
+    #[test]
+    fn search_matches_sender_and_multibyte_case_and_truncates_preview() {
+        let mut log = SessionLog::new(1024 * 1024);
+        let long_body = format!("1行目\n{}\r\n末尾", "あ".repeat(100));
+        log.push_message(
+            ThreadKey::Broadcast,
+            InMemoryChatMessage::new("m1", "s1", "Sato", &long_body, 100, DeliveryState::Received),
+        )
+        .unwrap();
+
+        let by_sender = log.search(None, "sato", 10);
+        assert_eq!(by_sender.len(), 1);
+        assert!(!by_sender[0].preview.contains('\n'));
+        assert!(!by_sender[0].preview.contains('\r'));
+        assert!(by_sender[0].preview.ends_with("..."));
+        assert_eq!(by_sender[0].preview.chars().count(), 83);
+
+        let by_jp = log.search(None, "末尾", 10);
+        assert_eq!(by_jp.len(), 1);
     }
 }
