@@ -708,6 +708,467 @@ fn apply_dpi_change(hwnd: HWND, new_dpi: u32, suggested: &RECT) {
     });
 }
 
+unsafe fn handle_wm_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+    if lparam == 0 {
+        return -1;
+    }
+    let cs = unsafe { &*(lparam as *const CREATESTRUCTW) };
+    if cs.lpCreateParams.is_null() {
+        return -1;
+    }
+    let pending_slot = unsafe { &mut *(cs.lpCreateParams as *mut Option<PendingWindowInit>) };
+    let Some(init_box) = pending_slot.take() else {
+        return -1;
+    };
+    let hinst = unsafe { GetModuleHandleW(null()) };
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let high_contrast = is_high_contrast();
+
+    let theme = ThemeResources::new(dpi);
+    theme.apply_icons_to_window(hwnd);
+    apply_window_dwm_attributes(hwnd);
+
+    let menu = create_main_menu_bar();
+    sync_menu_enabled_state(menu.bar, AppStateKind::LoggedOut);
+    sync_option_menu_checks(menu.bar, &init_box.config);
+
+    let login_ctrls = create_login_controls(hwnd, hinst, theme.ui_font, theme.bold_font);
+    let main_ctrls =
+        create_main_controls(hwnd, hinst, theme.ui_font, theme.bold_font, high_contrast);
+    let lock_ctrls = create_lock_controls(hwnd, hinst, theme.ui_font, theme.bold_font);
+    set_input_send_on_enter(main_ctrls.input_edit, init_box.config.send_on_enter);
+
+    let (event_tx, event_rx) = std::sync::mpsc::channel();
+    let hwnd_raw = hwnd as usize;
+    let alive_flag = Arc::clone(&init_box.window_alive);
+    let wake_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if alive_flag.load(Ordering::SeqCst) {
+            let _ = unsafe { PostMessageW(hwnd_raw as HWND, WM_APP_EVENT, 0, 0) };
+        }
+    });
+    let app_handle = {
+        let _enter = init_box.runtime_handle.enter();
+        spawn_coordinator(
+            CoordinatorOptions::production(init_box.paths.clone()),
+            event_tx,
+            wake_ui,
+        )
+    };
+
+    let handles = UiHandles {
+        hmenu_main: menu.bar,
+        hmenu_status: menu.status_sub,
+        theme,
+        login_title: login_ctrls.title,
+        login_subtitle: login_ctrls.subtitle,
+        login_name_label: login_ctrls.name_label,
+        login_name_edit: login_ctrls.name_edit,
+        login_pass_label: login_ctrls.pass_label,
+        login_pass_edit: login_ctrls.pass_edit,
+        login_pass_guide: login_ctrls.pass_guide,
+        login_show_pass: login_ctrls.show_pass,
+        login_submit: login_ctrls.submit,
+        login_cancel: login_ctrls.cancel,
+        login_options: login_ctrls.options,
+        login_status: login_ctrls.status,
+        main_peer_label: main_ctrls.peer_label,
+        main_peer_list: main_ctrls.peer_list,
+        main_thread_header: main_ctrls.thread_header,
+        main_notice: main_ctrls.notice,
+        main_chat_list: main_ctrls.chat_list,
+        main_reply_label: main_ctrls.reply_label,
+        main_reply_clear_btn: main_ctrls.reply_clear_btn,
+        main_input_edit: main_ctrls.input_edit,
+        main_send_btn: main_ctrls.send_btn,
+        main_file_btn: main_ctrls.file_btn,
+        main_statusbar: main_ctrls.statusbar,
+        lock_title: lock_ctrls.title,
+        lock_guide: lock_ctrls.guide,
+        lock_pass_label: lock_ctrls.pass_label,
+        lock_pass_edit: lock_ctrls.pass_edit,
+        lock_unlock_btn: lock_ctrls.unlock_btn,
+        lock_logout_btn: lock_ctrls.logout_btn,
+        lock_status: lock_ctrls.status,
+    };
+    let state = UiState {
+        app_state: AppStateKind::LoggedOut,
+        paths: init_box.paths,
+        config: init_box.config,
+        cmd_tx: app_handle.cmd_tx,
+        log_reader: app_handle.log_reader,
+        event_rx,
+        active_thread: ThreadKey::Broadcast,
+        peers: Vec::new(),
+        display_name: String::new(),
+        room_code: String::new(),
+        ephemeral_peer_id: String::new(),
+        tcp_port: 0,
+        udp_port: 0,
+        nic_info: None,
+        status: UserStatus::Online,
+        total_log_bytes: 0,
+        last_lv_count: 0,
+        notice_text: String::new(),
+        dpi,
+        high_contrast,
+        modal_open: false,
+        last_focus: handles.login_name_edit,
+        window_alive: init_box.window_alive,
+        multi_instance: init_box.multi_instance,
+        sound: SoundController::new(),
+        broadcast_unread_count: 0,
+        unread_by_peer: HashMap::new(),
+        last_search_query: Zeroizing::new(String::new()),
+        auto_away_triggered: false,
+        tray_icon_added: false,
+        active_transfers: Vec::new(),
+        pending_file_offers: VecDeque::new(),
+        locked_at: None,
+        auto_logout_sent: false,
+        logout_initiated_while_locked: false,
+        pending_delivery_sync: false,
+        delivery_debounce_timer_active: false,
+        pending_reply: None,
+    };
+    if let Ok(mut slot) = init_box.join_slot.lock() {
+        *slot = Some(app_handle.join_handle);
+    }
+
+    let mut rc: RECT = unsafe { zeroed() };
+    unsafe { GetClientRect(hwnd, &raw mut rc) };
+    layout_login_controls(&handles, rc.right - rc.left, rc.bottom - rc.top, dpi);
+    layout_main_controls(&handles, rc.right - rc.left, rc.bottom - rc.top, dpi);
+    layout_lock_controls(&handles, rc.right - rc.left, rc.bottom - rc.top, dpi);
+    show_main_controls(&handles, false);
+    show_lock_controls(&handles, false);
+    show_login_controls(&handles, true);
+    init_thread_locals(handles, state);
+    unsafe { SetTimer(hwnd, TIMER_AUTO_AWAY, 10_000, None) };
+    0
+}
+
+unsafe fn handle_wm_timer(hwnd: HWND, wparam: WPARAM) -> LRESULT {
+    if wparam == TIMER_AUTO_AWAY {
+        let mut lii = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        let idle_ms = if unsafe { GetLastInputInfo(&raw mut lii) } != 0 {
+            Some(unsafe { GetTickCount() }.wrapping_sub(lii.dwTime))
+        } else {
+            None
+        };
+        let now = Instant::now();
+        with_ui_and_state_mut(|handles, state| {
+            if state.app_state == AppStateKind::Locked {
+                try_auto_logout_if_due(state, now);
+                return;
+            }
+            if state.app_state != AppStateKind::LoggedIn {
+                return;
+            }
+            let Some(idle_ms) = idle_ms else {
+                return;
+            };
+            let mins = state.config.auto_away_minutes;
+            if mins == 0 {
+                return;
+            }
+            let threshold_ms = u32::from(mins).saturating_mul(60_000);
+            if idle_ms >= threshold_ms && state.status == UserStatus::Online {
+                state.auto_away_triggered = true;
+                state.status = UserStatus::Away;
+                sync_status_menu_check(handles.hmenu_status, UserStatus::Away);
+                update_status_bar(handles, state);
+                let _ = state
+                    .cmd_tx
+                    .try_send(UiCommand::ChangeStatus(UserStatus::Away));
+            } else if idle_ms < 15_000
+                && state.auto_away_triggered
+                && state.status == UserStatus::Away
+            {
+                state.auto_away_triggered = false;
+                state.status = UserStatus::Online;
+                sync_status_menu_check(handles.hmenu_status, UserStatus::Online);
+                update_status_bar(handles, state);
+                let _ = state
+                    .cmd_tx
+                    .try_send(UiCommand::ChangeStatus(UserStatus::Online));
+            }
+        });
+    } else if wparam == TIMER_DELIVERY_DEBOUNCE {
+        unsafe { KillTimer(hwnd, TIMER_DELIVERY_DEBOUNCE) };
+        let lv_opt = with_ui_and_state_mut(|handles, state| {
+            state.delivery_debounce_timer_active = false;
+            if state.app_state == AppStateKind::LoggedIn && state.pending_delivery_sync {
+                state.pending_delivery_sync = false;
+                Some(prepare_virtual_listview_sync(handles, state, false))
+            } else {
+                state.pending_delivery_sync = false;
+                None
+            }
+        })
+        .flatten();
+        if let Some(lv) = lv_opt {
+            apply_virtual_listview_sync(lv);
+        }
+    }
+    0
+}
+
+unsafe fn handle_wm_activate(hwnd: HWND, wparam: WPARAM) -> LRESULT {
+    if (wparam & 0xFFFF) as u32 != WA_INACTIVE {
+        let focus_target = with_ui_and_state_mut(|handles, state| {
+            if state.modal_open {
+                return None;
+            }
+            if state.app_state == AppStateKind::LoggedIn {
+                let active = state.active_thread.clone();
+                if clear_unread_for_thread(state, &active) {
+                    refresh_peer_list(handles, state);
+                }
+            }
+            let cur = unsafe { GetFocus() };
+            if cur.is_null() || cur == hwnd {
+                Some(match state.app_state {
+                    AppStateKind::LoggedOut => handles.login_name_edit,
+                    AppStateKind::Authenticating => handles.login_cancel,
+                    AppStateKind::LoggedIn => {
+                        if !state.last_focus.is_null() {
+                            state.last_focus
+                        } else {
+                            handles.main_input_edit
+                        }
+                    }
+                    AppStateKind::Locked => handles.lock_pass_edit,
+                    AppStateKind::LoggingOut | AppStateKind::Exiting => null_mut(),
+                })
+            } else {
+                None
+            }
+        })
+        .flatten();
+        if let Some(target) = focus_target {
+            focus_control(target);
+        }
+    }
+    0
+}
+
+fn handle_wm_command(hwnd: HWND, wparam: WPARAM) -> Option<LRESULT> {
+    let id = wparam & 0xFFFF;
+    let code = ((wparam >> 16) & 0xFFFF) as u32;
+    match id {
+        IDC_LOGIN_PASS_EDIT if code == EN_CHANGE => {
+            with_ui(update_password_guide);
+        }
+        IDC_LOGIN_SHOW_PASS if code == BN_CLICKED => {
+            with_ui(toggle_password_visibility);
+        }
+        IDC_LOGIN_SUBMIT if code == BN_CLICKED => submit_login(),
+        IDC_LOGIN_CANCEL if code == BN_CLICKED => {
+            with_ui_and_state_mut(|handles, state| {
+                if state.app_state == AppStateKind::Authenticating {
+                    let _ = state.cmd_tx.try_send(UiCommand::CancelLogin);
+                    set_login_status_message(handles, "ログインをキャンセルしています...");
+                }
+            });
+        }
+        IDC_LOGIN_OPTIONS | IDM_OPTIONS => handle_options_modal(hwnd),
+        IDC_MAIN_PEER_LIST if code == LBN_SELCHANGE => handle_peer_list_selchange(),
+        IDC_MAIN_SEND_BTN if code == BN_CLICKED => send_current_input(),
+        IDC_MAIN_FILE_BTN if code == BN_CLICKED => handle_file_button_clicked(hwnd),
+        IDC_MAIN_REPLY_CLEAR_BTN if code == BN_CLICKED => clear_pending_reply_and_relayout(hwnd),
+        IDC_LOCK_UNLOCK_BTN if code == BN_CLICKED => submit_unlock(),
+        IDC_LOCK_LOGOUT_BTN if code == BN_CLICKED => handle_logout_request(hwnd),
+        IDM_STATUS_ONLINE | IDM_STATUS_AWAY | IDM_STATUS_BUSY => {
+            let next_status = match id {
+                IDM_STATUS_AWAY => UserStatus::Away,
+                IDM_STATUS_BUSY => UserStatus::Busy,
+                _ => UserStatus::Online,
+            };
+            with_ui_and_state_mut(|handles, state| {
+                if state.app_state == AppStateKind::LoggedIn {
+                    state.auto_away_triggered = false;
+                    state.status = next_status;
+                    sync_status_menu_check(handles.hmenu_status, next_status);
+                    update_status_bar(handles, state);
+                    let _ = state.cmd_tx.try_send(UiCommand::ChangeStatus(next_status));
+                }
+            });
+        }
+        IDM_LOCK_SCREEN => {
+            with_state(|state| {
+                if state.app_state == AppStateKind::LoggedIn && !state.modal_open {
+                    let _ = state.cmd_tx.try_send(UiCommand::LockScreen);
+                }
+            });
+        }
+        IDM_SEARCH => handle_search_modal(hwnd),
+        IDM_TOGGLE_SOUND => {
+            with_ui_and_state_mut(|handles, state| {
+                if state.app_state == AppStateKind::Locked {
+                    return;
+                }
+                state.config.sound_enabled = !state.config.sound_enabled;
+                let next = state.config.clone();
+                sync_option_menu_checks(handles.hmenu_main, &next);
+                let _ = state.cmd_tx.try_send(UiCommand::UpdateConfig(next));
+            });
+        }
+        IDM_TOGGLE_SEND_ON_ENTER => {
+            with_ui_and_state_mut(|handles, state| {
+                if state.app_state == AppStateKind::Locked {
+                    return;
+                }
+                state.config.send_on_enter = !state.config.send_on_enter;
+                let next = state.config.clone();
+                set_input_send_on_enter(handles.main_input_edit, next.send_on_enter);
+                sync_option_menu_checks(handles.hmenu_main, &next);
+                let _ = state.cmd_tx.try_send(UiCommand::UpdateConfig(next));
+            });
+        }
+        IDM_LOGOUT => handle_logout_request(hwnd),
+        IDM_EXIT => handle_exit_request(hwnd),
+        IDM_SHOW_DETAIL => open_selected_message_detail(hwnd),
+        IDM_RETRY_SELECTED => retry_selected_message(),
+        IDM_EXPORT_CHAT_LOG => export_current_chat_log(hwnd),
+        IDM_INSERT_MENTION => show_mention_picker_menu(hwnd),
+        IDM_CLEAR_CURRENT => {
+            with_ui_and_state_mut(|handles, state| {
+                if state.app_state == AppStateKind::LoggedIn {
+                    let thread = state.active_thread.clone();
+                    let _ = state.cmd_tx.try_send(UiCommand::ClearSessionChat {
+                        thread: Some(thread),
+                    });
+                    set_notice_text(handles, state, "現在表示中の会話ログを消去しました。");
+                }
+            });
+        }
+        IDM_CLEAR_ALL => {
+            with_ui_and_state_mut(|handles, state| {
+                if state.app_state == AppStateKind::LoggedIn {
+                    let _ = state
+                        .cmd_tx
+                        .try_send(UiCommand::ClearSessionChat { thread: None });
+                    set_notice_text(handles, state, "全スレッドの会話ログを消去しました。");
+                }
+            });
+        }
+        IDM_SEND_FILE => start_send_file_flow(hwnd),
+        IDM_CANCEL_FILE_TRANSFER => cancel_active_file_transfer(),
+        IDM_ADD_MANUAL_PEER => handle_manual_peer_modal(hwnd),
+        IDM_REFRESH_NETWORK => {
+            with_state(|state| {
+                if state.app_state == AppStateKind::LoggedIn {
+                    let _ = state.cmd_tx.try_send(UiCommand::RefreshNetwork);
+                }
+            });
+        }
+        IDM_CONN_INFO => {
+            run_guarded_modal(
+                hwnd,
+                |s| {
+                    (s.app_state == AppStateKind::LoggedIn)
+                        .then(|| (build_connection_info_text(s), s.dpi))
+                },
+                |(text, dpi)| show_connection_info_dialog(hwnd, &text, dpi),
+                |_, _, _| {},
+                |()| {},
+            );
+        }
+        IDM_SHORTCUTS => {
+            run_guarded_modal(
+                hwnd,
+                |s| Some(s.dpi),
+                |dpi| show_shortcuts_dialog(hwnd, dpi),
+                |_, _, _| {},
+                |()| {},
+            );
+        }
+        IDM_ABOUT => {
+            run_guarded_modal(
+                hwnd,
+                |s| Some(s.dpi),
+                |dpi| show_about_dialog(hwnd, dpi),
+                |_, _, _| {},
+                |()| {},
+            );
+        }
+        _ => return None,
+    }
+    Some(0)
+}
+
+unsafe fn handle_wm_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
+    if lparam == 0 {
+        return None;
+    }
+    let hdr = unsafe { &*(lparam as *const windows_sys::Win32::UI::Controls::NMHDR) };
+    if hdr.idFrom == IDC_MAIN_CHAT_LIST {
+        if hdr.code == windows_sys::Win32::UI::Controls::LVN_GETDISPINFOW {
+            with_state(|state| handle_lv_getdispinfo(lparam, state));
+            return Some(0);
+        }
+        if hdr.code == windows_sys::Win32::UI::Controls::LVN_ITEMACTIVATE {
+            let act =
+                unsafe { &*(lparam as *const windows_sys::Win32::UI::Controls::NMITEMACTIVATE) };
+            if act.iItem >= 0 {
+                unsafe { PostMessageW(hwnd, WM_APP_OPEN_DETAIL, 0, 0) };
+            }
+            return Some(0);
+        }
+    }
+    None
+}
+
+fn handle_wm_contextmenu(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    let target = with_ui(|handles| {
+        let src = wparam as HWND;
+        if !handles.main_chat_list.is_null() && src == handles.main_chat_list {
+            Some(1)
+        } else if !handles.main_peer_list.is_null() && src == handles.main_peer_list {
+            Some(2)
+        } else {
+            None
+        }
+    })
+    .flatten();
+    match target {
+        Some(1) => {
+            show_chat_list_context_menu(hwnd, lparam);
+            Some(0)
+        }
+        Some(2) => {
+            show_peer_list_context_menu(hwnd, lparam);
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
+unsafe fn handle_wm_destroy(hwnd: HWND) -> LRESULT {
+    unsafe {
+        KillTimer(hwnd, TIMER_AUTO_AWAY);
+        KillTimer(hwnd, TIMER_DELIVERY_DEBOUNCE);
+    }
+    with_ui_and_state_mut(|handles, state| {
+        state.window_alive.store(false, Ordering::SeqCst);
+        remove_tray_icon(hwnd, &mut state.tray_icon_added);
+        remove_main_subclasses(handles);
+        unsafe {
+            SetMenu(hwnd, null_mut());
+            if !handles.hmenu_main.is_null() {
+                DestroyMenu(handles.hmenu_main);
+                handles.hmenu_main = null_mut();
+            }
+        }
+    });
+    clear_thread_locals();
+    unsafe { PostQuitMessage(0) };
+    0
+}
+
 unsafe extern "system" fn main_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -716,150 +1177,7 @@ unsafe extern "system" fn main_wnd_proc(
 ) -> LRESULT {
     guard_wnd_proc(0, || unsafe {
         match msg {
-            WM_CREATE => {
-                if lparam == 0 {
-                    return -1;
-                }
-                let cs = &*(lparam as *const CREATESTRUCTW);
-                if cs.lpCreateParams.is_null() {
-                    return -1;
-                }
-                let pending_slot = &mut *(cs.lpCreateParams as *mut Option<PendingWindowInit>);
-                let Some(init_box) = pending_slot.take() else {
-                    return -1;
-                };
-                let hinst = GetModuleHandleW(null());
-                let dpi = GetDpiForWindow(hwnd).max(96);
-                let high_contrast = is_high_contrast();
-
-                let theme = ThemeResources::new(dpi);
-                theme.apply_icons_to_window(hwnd);
-                apply_window_dwm_attributes(hwnd);
-
-                let menu = create_main_menu_bar();
-                sync_menu_enabled_state(menu.bar, AppStateKind::LoggedOut);
-                sync_option_menu_checks(menu.bar, &init_box.config);
-
-                let login_ctrls =
-                    create_login_controls(hwnd, hinst, theme.ui_font, theme.bold_font);
-                let main_ctrls = create_main_controls(
-                    hwnd,
-                    hinst,
-                    theme.ui_font,
-                    theme.bold_font,
-                    high_contrast,
-                );
-                let lock_ctrls = create_lock_controls(hwnd, hinst, theme.ui_font, theme.bold_font);
-                set_input_send_on_enter(main_ctrls.input_edit, init_box.config.send_on_enter);
-
-                let (event_tx, event_rx) = std::sync::mpsc::channel();
-                let hwnd_raw = hwnd as usize;
-                let alive_flag = Arc::clone(&init_box.window_alive);
-                let wake_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    if alive_flag.load(Ordering::SeqCst) {
-                        let _ = PostMessageW(hwnd_raw as HWND, WM_APP_EVENT, 0, 0);
-                    }
-                });
-                let app_handle = {
-                    let _enter = init_box.runtime_handle.enter();
-                    spawn_coordinator(
-                        CoordinatorOptions::production(init_box.paths.clone()),
-                        event_tx,
-                        wake_ui,
-                    )
-                };
-
-                let handles = UiHandles {
-                    hmenu_main: menu.bar,
-                    hmenu_status: menu.status_sub,
-                    theme,
-                    login_title: login_ctrls.title,
-                    login_subtitle: login_ctrls.subtitle,
-                    login_name_label: login_ctrls.name_label,
-                    login_name_edit: login_ctrls.name_edit,
-                    login_pass_label: login_ctrls.pass_label,
-                    login_pass_edit: login_ctrls.pass_edit,
-                    login_pass_guide: login_ctrls.pass_guide,
-                    login_show_pass: login_ctrls.show_pass,
-                    login_submit: login_ctrls.submit,
-                    login_cancel: login_ctrls.cancel,
-                    login_options: login_ctrls.options,
-                    login_status: login_ctrls.status,
-                    main_peer_label: main_ctrls.peer_label,
-                    main_peer_list: main_ctrls.peer_list,
-                    main_thread_header: main_ctrls.thread_header,
-                    main_notice: main_ctrls.notice,
-                    main_chat_list: main_ctrls.chat_list,
-                    main_reply_label: main_ctrls.reply_label,
-                    main_reply_clear_btn: main_ctrls.reply_clear_btn,
-                    main_input_edit: main_ctrls.input_edit,
-                    main_send_btn: main_ctrls.send_btn,
-                    main_file_btn: main_ctrls.file_btn,
-                    main_statusbar: main_ctrls.statusbar,
-                    lock_title: lock_ctrls.title,
-                    lock_guide: lock_ctrls.guide,
-                    lock_pass_label: lock_ctrls.pass_label,
-                    lock_pass_edit: lock_ctrls.pass_edit,
-                    lock_unlock_btn: lock_ctrls.unlock_btn,
-                    lock_logout_btn: lock_ctrls.logout_btn,
-                    lock_status: lock_ctrls.status,
-                };
-                let state = UiState {
-                    app_state: AppStateKind::LoggedOut,
-                    paths: init_box.paths,
-                    config: init_box.config,
-                    cmd_tx: app_handle.cmd_tx,
-                    log_reader: app_handle.log_reader,
-                    event_rx,
-                    active_thread: ThreadKey::Broadcast,
-                    peers: Vec::new(),
-                    display_name: String::new(),
-                    room_code: String::new(),
-                    ephemeral_peer_id: String::new(),
-                    tcp_port: 0,
-                    udp_port: 0,
-                    nic_info: None,
-                    status: UserStatus::Online,
-                    total_log_bytes: 0,
-                    last_lv_count: 0,
-                    notice_text: String::new(),
-                    dpi,
-                    high_contrast,
-                    modal_open: false,
-                    last_focus: handles.login_name_edit,
-                    window_alive: init_box.window_alive,
-                    multi_instance: init_box.multi_instance,
-                    sound: SoundController::new(),
-                    broadcast_unread_count: 0,
-                    unread_by_peer: HashMap::new(),
-                    last_search_query: Zeroizing::new(String::new()),
-                    auto_away_triggered: false,
-                    tray_icon_added: false,
-                    active_transfers: Vec::new(),
-                    pending_file_offers: VecDeque::new(),
-                    locked_at: None,
-                    auto_logout_sent: false,
-                    logout_initiated_while_locked: false,
-                    pending_delivery_sync: false,
-                    delivery_debounce_timer_active: false,
-                    pending_reply: None,
-                };
-                if let Ok(mut slot) = init_box.join_slot.lock() {
-                    *slot = Some(app_handle.join_handle);
-                }
-
-                let mut rc: RECT = zeroed();
-                GetClientRect(hwnd, &raw mut rc);
-                layout_login_controls(&handles, rc.right - rc.left, rc.bottom - rc.top, dpi);
-                layout_main_controls(&handles, rc.right - rc.left, rc.bottom - rc.top, dpi);
-                layout_lock_controls(&handles, rc.right - rc.left, rc.bottom - rc.top, dpi);
-                show_main_controls(&handles, false);
-                show_lock_controls(&handles, false);
-                show_login_controls(&handles, true);
-                init_thread_locals(handles, state);
-                SetTimer(hwnd, TIMER_AUTO_AWAY, 10_000, None);
-                0
-            }
+            WM_CREATE => handle_wm_create(hwnd, lparam),
             WM_SIZE => {
                 let cw = (lparam & 0xFFFF) as i16 as i32;
                 let ch = ((lparam >> 16) & 0xFFFF) as i16 as i32;
@@ -870,75 +1188,7 @@ unsafe extern "system" fn main_wnd_proc(
                 });
                 0
             }
-            WM_TIMER => {
-                if wparam == TIMER_AUTO_AWAY {
-                    let mut lii = LASTINPUTINFO {
-                        cbSize: size_of::<LASTINPUTINFO>() as u32,
-                        dwTime: 0,
-                    };
-                    let idle_ms = if GetLastInputInfo(&raw mut lii) != 0 {
-                        Some(GetTickCount().wrapping_sub(lii.dwTime))
-                    } else {
-                        None
-                    };
-                    let now = Instant::now();
-                    with_ui_and_state_mut(|handles, state| {
-                        if state.app_state == AppStateKind::Locked {
-                            try_auto_logout_if_due(state, now);
-                            return;
-                        }
-                        if state.app_state != AppStateKind::LoggedIn {
-                            return;
-                        }
-                        let Some(idle_ms) = idle_ms else {
-                            return;
-                        };
-                        let mins = state.config.auto_away_minutes;
-                        if mins == 0 {
-                            return;
-                        }
-                        let threshold_ms = u32::from(mins).saturating_mul(60_000);
-                        if idle_ms >= threshold_ms && state.status == UserStatus::Online {
-                            state.auto_away_triggered = true;
-                            state.status = UserStatus::Away;
-                            sync_status_menu_check(handles.hmenu_status, UserStatus::Away);
-                            update_status_bar(handles, state);
-                            let _ = state
-                                .cmd_tx
-                                .try_send(UiCommand::ChangeStatus(UserStatus::Away));
-                        } else if idle_ms < 15_000
-                            && state.auto_away_triggered
-                            && state.status == UserStatus::Away
-                        {
-                            state.auto_away_triggered = false;
-                            state.status = UserStatus::Online;
-                            sync_status_menu_check(handles.hmenu_status, UserStatus::Online);
-                            update_status_bar(handles, state);
-                            let _ = state
-                                .cmd_tx
-                                .try_send(UiCommand::ChangeStatus(UserStatus::Online));
-                        }
-                    });
-                } else if wparam == TIMER_DELIVERY_DEBOUNCE {
-                    KillTimer(hwnd, TIMER_DELIVERY_DEBOUNCE);
-                    let lv_opt = with_ui_and_state_mut(|handles, state| {
-                        state.delivery_debounce_timer_active = false;
-                        if state.app_state == AppStateKind::LoggedIn && state.pending_delivery_sync
-                        {
-                            state.pending_delivery_sync = false;
-                            Some(prepare_virtual_listview_sync(handles, state, false))
-                        } else {
-                            state.pending_delivery_sync = false;
-                            None
-                        }
-                    })
-                    .flatten();
-                    if let Some(lv) = lv_opt {
-                        apply_virtual_listview_sync(lv);
-                    }
-                }
-                0
-            }
+            WM_TIMER => handle_wm_timer(hwnd, wparam),
             WM_GETMINMAXINFO => {
                 if lparam == 0 {
                     return 0;
@@ -983,316 +1233,15 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 })
                 .flatten();
-                if let Some(brush) = custom {
-                    return brush;
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+                custom.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
             }
-            WM_ACTIVATE => {
-                if (wparam & 0xFFFF) as u32 != WA_INACTIVE {
-                    let focus_target = with_ui_and_state_mut(|handles, state| {
-                        if state.modal_open {
-                            return None;
-                        }
-                        if state.app_state == AppStateKind::LoggedIn {
-                            let active = state.active_thread.clone();
-                            if clear_unread_for_thread(state, &active) {
-                                refresh_peer_list(handles, state);
-                            }
-                        }
-                        let cur = GetFocus();
-                        if cur.is_null() || cur == hwnd {
-                            Some(match state.app_state {
-                                AppStateKind::LoggedOut => handles.login_name_edit,
-                                AppStateKind::Authenticating => handles.login_cancel,
-                                AppStateKind::LoggedIn => {
-                                    if !state.last_focus.is_null() {
-                                        state.last_focus
-                                    } else {
-                                        handles.main_input_edit
-                                    }
-                                }
-                                AppStateKind::Locked => handles.lock_pass_edit,
-                                AppStateKind::LoggingOut | AppStateKind::Exiting => null_mut(),
-                            })
-                        } else {
-                            None
-                        }
-                    })
-                    .flatten();
-                    if let Some(target) = focus_target {
-                        focus_control(target);
-                    }
-                }
-                0
-            }
-            WM_COMMAND => {
-                let id = wparam & 0xFFFF;
-                let code = ((wparam >> 16) & 0xFFFF) as u32;
-                match id {
-                    IDC_LOGIN_PASS_EDIT if code == EN_CHANGE => {
-                        with_ui(update_password_guide);
-                        return 0;
-                    }
-                    IDC_LOGIN_SHOW_PASS if code == BN_CLICKED => {
-                        with_ui(toggle_password_visibility);
-                        return 0;
-                    }
-                    IDC_LOGIN_SUBMIT if code == BN_CLICKED => {
-                        submit_login();
-                        return 0;
-                    }
-                    IDC_LOGIN_CANCEL if code == BN_CLICKED => {
-                        with_ui_and_state_mut(|handles, state| {
-                            if state.app_state == AppStateKind::Authenticating {
-                                let _ = state.cmd_tx.try_send(UiCommand::CancelLogin);
-                                set_login_status_message(
-                                    handles,
-                                    "ログインをキャンセルしています...",
-                                );
-                            }
-                        });
-                        return 0;
-                    }
-                    IDC_LOGIN_OPTIONS | IDM_OPTIONS => {
-                        handle_options_modal(hwnd);
-                        return 0;
-                    }
-                    IDC_MAIN_PEER_LIST if code == LBN_SELCHANGE => {
-                        handle_peer_list_selchange();
-                        return 0;
-                    }
-                    IDC_MAIN_SEND_BTN if code == BN_CLICKED => {
-                        send_current_input();
-                        return 0;
-                    }
-                    IDC_MAIN_FILE_BTN if code == BN_CLICKED => {
-                        handle_file_button_clicked(hwnd);
-                        return 0;
-                    }
-                    IDC_MAIN_REPLY_CLEAR_BTN if code == BN_CLICKED => {
-                        clear_pending_reply_and_relayout(hwnd);
-                        return 0;
-                    }
-                    IDC_LOCK_UNLOCK_BTN if code == BN_CLICKED => {
-                        submit_unlock();
-                        return 0;
-                    }
-                    IDC_LOCK_LOGOUT_BTN if code == BN_CLICKED => {
-                        handle_logout_request(hwnd);
-                        return 0;
-                    }
-                    IDM_STATUS_ONLINE | IDM_STATUS_AWAY | IDM_STATUS_BUSY => {
-                        let next_status = match id {
-                            IDM_STATUS_AWAY => UserStatus::Away,
-                            IDM_STATUS_BUSY => UserStatus::Busy,
-                            _ => UserStatus::Online,
-                        };
-                        with_ui_and_state_mut(|handles, state| {
-                            if state.app_state == AppStateKind::LoggedIn {
-                                state.auto_away_triggered = false;
-                                state.status = next_status;
-                                sync_status_menu_check(handles.hmenu_status, next_status);
-                                update_status_bar(handles, state);
-                                let _ = state.cmd_tx.try_send(UiCommand::ChangeStatus(next_status));
-                            }
-                        });
-                        return 0;
-                    }
-                    IDM_LOCK_SCREEN => {
-                        with_state(|state| {
-                            if state.app_state == AppStateKind::LoggedIn && !state.modal_open {
-                                let _ = state.cmd_tx.try_send(UiCommand::LockScreen);
-                            }
-                        });
-                        return 0;
-                    }
-                    IDM_SEARCH => {
-                        handle_search_modal(hwnd);
-                        return 0;
-                    }
-                    IDM_TOGGLE_SOUND => {
-                        with_ui_and_state_mut(|handles, state| {
-                            if state.app_state == AppStateKind::Locked {
-                                return;
-                            }
-                            state.config.sound_enabled = !state.config.sound_enabled;
-                            let next = state.config.clone();
-                            sync_option_menu_checks(handles.hmenu_main, &next);
-                            let _ = state.cmd_tx.try_send(UiCommand::UpdateConfig(next));
-                        });
-                        return 0;
-                    }
-                    IDM_TOGGLE_SEND_ON_ENTER => {
-                        with_ui_and_state_mut(|handles, state| {
-                            if state.app_state == AppStateKind::Locked {
-                                return;
-                            }
-                            state.config.send_on_enter = !state.config.send_on_enter;
-                            let next = state.config.clone();
-                            set_input_send_on_enter(handles.main_input_edit, next.send_on_enter);
-                            sync_option_menu_checks(handles.hmenu_main, &next);
-                            let _ = state.cmd_tx.try_send(UiCommand::UpdateConfig(next));
-                        });
-                        return 0;
-                    }
-                    IDM_LOGOUT => {
-                        handle_logout_request(hwnd);
-                        return 0;
-                    }
-                    IDM_EXIT => {
-                        handle_exit_request(hwnd);
-                        return 0;
-                    }
-                    IDM_SHOW_DETAIL => {
-                        open_selected_message_detail(hwnd);
-                        return 0;
-                    }
-                    IDM_RETRY_SELECTED => {
-                        retry_selected_message();
-                        return 0;
-                    }
-                    IDM_EXPORT_CHAT_LOG => {
-                        export_current_chat_log(hwnd);
-                        return 0;
-                    }
-                    IDM_INSERT_MENTION => {
-                        show_mention_picker_menu(hwnd);
-                        return 0;
-                    }
-                    IDM_CLEAR_CURRENT => {
-                        with_ui_and_state_mut(|handles, state| {
-                            if state.app_state == AppStateKind::LoggedIn {
-                                let thread = state.active_thread.clone();
-                                let _ = state.cmd_tx.try_send(UiCommand::ClearSessionChat {
-                                    thread: Some(thread),
-                                });
-                                set_notice_text(
-                                    handles,
-                                    state,
-                                    "現在表示中の会話ログを消去しました。",
-                                );
-                            }
-                        });
-                        return 0;
-                    }
-                    IDM_CLEAR_ALL => {
-                        with_ui_and_state_mut(|handles, state| {
-                            if state.app_state == AppStateKind::LoggedIn {
-                                let _ = state
-                                    .cmd_tx
-                                    .try_send(UiCommand::ClearSessionChat { thread: None });
-                                set_notice_text(
-                                    handles,
-                                    state,
-                                    "全スレッドの会話ログを消去しました。",
-                                );
-                            }
-                        });
-                        return 0;
-                    }
-                    IDM_SEND_FILE => {
-                        start_send_file_flow(hwnd);
-                        return 0;
-                    }
-                    IDM_CANCEL_FILE_TRANSFER => {
-                        cancel_active_file_transfer();
-                        return 0;
-                    }
-                    IDM_ADD_MANUAL_PEER => {
-                        handle_manual_peer_modal(hwnd);
-                        return 0;
-                    }
-                    IDM_REFRESH_NETWORK => {
-                        with_state(|state| {
-                            if state.app_state == AppStateKind::LoggedIn {
-                                let _ = state.cmd_tx.try_send(UiCommand::RefreshNetwork);
-                            }
-                        });
-                        return 0;
-                    }
-                    IDM_CONN_INFO => {
-                        run_guarded_modal(
-                            hwnd,
-                            |s| {
-                                (s.app_state == AppStateKind::LoggedIn)
-                                    .then(|| (build_connection_info_text(s), s.dpi))
-                            },
-                            |(text, dpi)| show_connection_info_dialog(hwnd, &text, dpi),
-                            |_, _, _| {},
-                            |()| {},
-                        );
-                        return 0;
-                    }
-                    IDM_SHORTCUTS => {
-                        run_guarded_modal(
-                            hwnd,
-                            |s| Some(s.dpi),
-                            |dpi| show_shortcuts_dialog(hwnd, dpi),
-                            |_, _, _| {},
-                            |()| {},
-                        );
-                        return 0;
-                    }
-                    IDM_ABOUT => {
-                        run_guarded_modal(
-                            hwnd,
-                            |s| Some(s.dpi),
-                            |dpi| show_about_dialog(hwnd, dpi),
-                            |_, _, _| {},
-                            |()| {},
-                        );
-                        return 0;
-                    }
-                    _ => {}
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_NOTIFY => {
-                if lparam != 0 {
-                    let hdr = &*(lparam as *const windows_sys::Win32::UI::Controls::NMHDR);
-                    if hdr.idFrom == IDC_MAIN_CHAT_LIST {
-                        if hdr.code == windows_sys::Win32::UI::Controls::LVN_GETDISPINFOW {
-                            with_state(|state| handle_lv_getdispinfo(lparam, state));
-                            return 0;
-                        }
-                        if hdr.code == windows_sys::Win32::UI::Controls::LVN_ITEMACTIVATE {
-                            let act = &*(lparam
-                                as *const windows_sys::Win32::UI::Controls::NMITEMACTIVATE);
-                            if act.iItem >= 0 {
-                                PostMessageW(hwnd, WM_APP_OPEN_DETAIL, 0, 0);
-                            }
-                            return 0;
-                        }
-                    }
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_CONTEXTMENU => {
-                let target = with_ui(|handles| {
-                    let src = wparam as HWND;
-                    if !handles.main_chat_list.is_null() && src == handles.main_chat_list {
-                        Some(1)
-                    } else if !handles.main_peer_list.is_null() && src == handles.main_peer_list {
-                        Some(2)
-                    } else {
-                        None
-                    }
-                })
-                .flatten();
-                match target {
-                    Some(1) => {
-                        show_chat_list_context_menu(hwnd, lparam);
-                        return 0;
-                    }
-                    Some(2) => {
-                        show_peer_list_context_menu(hwnd, lparam);
-                        return 0;
-                    }
-                    _ => {}
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
+            WM_ACTIVATE => handle_wm_activate(hwnd, wparam),
+            WM_COMMAND => handle_wm_command(hwnd, wparam)
+                .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
+            WM_NOTIFY => handle_wm_notify(hwnd, lparam)
+                .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
+            WM_CONTEXTMENU => handle_wm_contextmenu(hwnd, wparam, lparam)
+                .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
             WM_APP_EVENT => {
                 drain_app_events(hwnd);
                 0
@@ -1305,23 +1254,7 @@ unsafe extern "system" fn main_wnd_proc(
                 handle_exit_request(hwnd);
                 0
             }
-            WM_DESTROY => {
-                KillTimer(hwnd, TIMER_AUTO_AWAY);
-                KillTimer(hwnd, TIMER_DELIVERY_DEBOUNCE);
-                with_ui_and_state_mut(|handles, state| {
-                    state.window_alive.store(false, Ordering::SeqCst);
-                    remove_tray_icon(hwnd, &mut state.tray_icon_added);
-                    remove_main_subclasses(handles);
-                    SetMenu(hwnd, null_mut());
-                    if !handles.hmenu_main.is_null() {
-                        DestroyMenu(handles.hmenu_main);
-                        handles.hmenu_main = null_mut();
-                    }
-                });
-                clear_thread_locals();
-                PostQuitMessage(0);
-                0
-            }
+            WM_DESTROY => handle_wm_destroy(hwnd),
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     })
