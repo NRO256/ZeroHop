@@ -31,7 +31,6 @@ const IDC_DLG_OPT_SOUND_MASTER: usize = 4307;
 const IDC_DLG_OPT_SOUND_LOGIN: usize = 4308;
 const IDC_DLG_OPT_SOUND_PEER: usize = 4309;
 const IDC_DLG_OPT_SOUND_MSG: usize = 4310;
-const IDC_DLG_OPT_SEND_ENTER: usize = 4311;
 const IDC_DLG_OPT_HIDE_PREVIEW: usize = 4312;
 const IDC_DLG_OPT_LOCK_LOGOUT: usize = 4313;
 const IDC_DLG_OPT_UIA_ANNOUNCE: usize = 4314;
@@ -115,7 +114,6 @@ struct OptionsHandler {
     hwnd_sound_login: HWND,
     hwnd_sound_peer: HWND,
     hwnd_sound_msg: HWND,
-    hwnd_send_enter: HWND,
     hwnd_hide_preview: HWND,
     hwnd_uia_announce: HWND,
     hwnd_err: HWND,
@@ -155,7 +153,6 @@ impl OptionsHandler {
                 (self.hwnd_sound_login, def.sound_on_login_logout),
                 (self.hwnd_sound_peer, def.sound_on_peer_presence),
                 (self.hwnd_sound_msg, def.sound_on_message),
-                (self.hwnd_send_enter, def.send_on_enter),
                 (self.hwnd_hide_preview, def.hide_notification_preview),
                 (self.hwnd_uia_announce, def.uia_announce_incoming),
             ] {
@@ -271,7 +268,6 @@ impl ModalHandler for OptionsHandler {
             next.sound_on_login_logout = is_checked(self.hwnd_sound_login);
             next.sound_on_peer_presence = is_checked(self.hwnd_sound_peer);
             next.sound_on_message = is_checked(self.hwnd_sound_msg);
-            next.send_on_enter = is_checked(self.hwnd_send_enter);
             next.hide_notification_preview = is_checked(self.hwnd_hide_preview);
             next.uia_announce_incoming = is_checked(self.hwnd_uia_announce);
             next.sanitize();
@@ -305,7 +301,7 @@ pub(crate) fn show_options_dialog(
         parent,
         "オプション設定 - ZeroHop",
         520,
-        626,
+        600,
         dpi,
         |dlg, hinst, ui_font, _| {
             let s = |v| scale_dpi(v, dpi);
@@ -485,15 +481,6 @@ pub(crate) fn show_options_dialog(
                 cfg_clone.sound_on_message,
                 (s(34), s(330), s(450), s(22)),
             );
-            let hwnd_send_enter = create_checkbox(
-                dlg,
-                hinst,
-                ui_font,
-                IDC_DLG_OPT_SEND_ENTER,
-                "Enterキーで送信する (Shift+Enterで改行)(&E)",
-                cfg_clone.send_on_enter,
-                (s(16), s(360), s(468), s(22)),
-            );
             let hwnd_hide_preview = create_checkbox(
                 dlg,
                 hinst,
@@ -501,7 +488,7 @@ pub(crate) fn show_options_dialog(
                 IDC_DLG_OPT_HIDE_PREVIEW,
                 "新着通知で送信者・本文プレビューを隠す(&P)",
                 cfg_clone.hide_notification_preview,
-                (s(16), s(386), s(468), s(22)),
+                (s(16), s(360), s(468), s(22)),
             );
             let hwnd_uia_announce = create_checkbox(
                 dlg,
@@ -510,7 +497,7 @@ pub(crate) fn show_options_dialog(
                 IDC_DLG_OPT_UIA_ANNOUNCE,
                 "新着メッセージをスクリーンリーダーで自動読み上げ(&R)",
                 cfg_clone.uia_announce_incoming,
-                (s(16), s(412), s(468), s(22)),
+                (s(16), s(386), s(468), s(22)),
             );
 
             let _lbl_note = create_static(
@@ -519,7 +506,7 @@ pub(crate) fn show_options_dialog(
                 ui_font,
                 0,
                 persist_note,
-                (s(16), s(446), s(472), s(34)),
+                (s(16), s(420), s(472), s(34)),
             );
             let hwnd_err = create_static(
                 dlg,
@@ -527,7 +514,7 @@ pub(crate) fn show_options_dialog(
                 ui_font,
                 IDC_DLG_OPT_ERR,
                 "",
-                (s(16), s(486), s(472), s(38)),
+                (s(16), s(460), s(472), s(38)),
             );
 
             let _btn_reset = create_button(
@@ -537,7 +524,7 @@ pub(crate) fn show_options_dialog(
                 IDC_DLG_OPT_RESET,
                 "既定値に戻す(&D)",
                 false,
-                (s(16), s(540), s(156), s(30)),
+                (s(16), s(514), s(156), s(30)),
             );
             let _btn_ok = create_button(
                 dlg,
@@ -546,7 +533,7 @@ pub(crate) fn show_options_dialog(
                 IDOK as usize,
                 "保存(&O)",
                 true,
-                (s(278), s(540), s(100), s(30)),
+                (s(278), s(514), s(100), s(30)),
             );
             let _btn_cancel = create_button(
                 dlg,
@@ -555,7 +542,7 @@ pub(crate) fn show_options_dialog(
                 IDCANCEL as usize,
                 "キャンセル",
                 false,
-                (s(388), s(540), s(100), s(30)),
+                (s(388), s(514), s(100), s(30)),
             );
 
             let handler = OptionsHandler {
@@ -571,7 +558,6 @@ pub(crate) fn show_options_dialog(
                 hwnd_sound_login,
                 hwnd_sound_peer,
                 hwnd_sound_msg,
-                hwnd_send_enter,
                 hwnd_hide_preview,
                 hwnd_uia_announce,
                 hwnd_err,

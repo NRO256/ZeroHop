@@ -1,5 +1,5 @@
 ======================================================================
-  ZeroHop v0.6.0 - ご利用案内 (README)
+  ZeroHop v0.6.1 - ご利用案内 (README)
   作成者: NRO / Antigravity
   ライセンス: MIT License (同梱の LICENSE を参照)
   対象 OS: Windows 11 (x86_64)
@@ -58,10 +58,11 @@ ZeroHop は、サーバーを設置せず同一 LAN 内で安全に連絡を取�
   個別 ON/OFF 可・オプション画面連動)、トレイ通知 (本文非表示設定可)、
   Windows UIA 自動読み上げ (新着・重要エラー・転送結果通知)、
   セッション内検索 (Ctrl+F・検索結果上 Enter ジャンプ対応)、
-  Enter 送信既定化 (Shift+Enter で改行、IME 変換確定時の誤送信防止、
-  Ctrl+Enter へ切替可)、自動離席 (既定 5 分)、ワンキー画面ロック
-  (Ctrl+L) およびロック中時限自動ログアウト (既定 30 分)、わかりやすい
-  日本語エラー案内、ハイコントラスト自動追従・高 DPI に対応しています。
+  Shift+Enter 送信・Enter 改行 (IME 変換確定時の誤送信防止)、
+  自動離席 (既定 5 分)、ワンキー画面ロック (Ctrl+L) およびロック中
+  時限自動ログアウト (既定 30 分)、わかりやすい日本語エラー案内、
+  ハイコントラスト自動追従・高 DPI、ヘルプメニューからの公式ポータル／
+  ダウンロードページ起動に対応しています。
 
 
 3. クイックスタート
@@ -106,9 +107,8 @@ ZeroHop は、サーバーを設置せず同一 LAN 内で安全に連絡を取�
                          (詳細・返信・メンション・コピー・再送・削除)
 - Esc (詳細ダイアログ) : ダイアログを閉じて直前選択行へフォーカス復帰
 - Esc (入力欄・返信中) : 返信先指定を解除
-- Enter (入力欄)       : 既定設定時のメッセージ送信
-                         (Shift+Enter で改行、IME 変換中は非送信)
-- Ctrl + Enter (入力欄): 「Enterキーで送信」無効時の送信 (Enter は改行)
+- Shift + Enter (入力欄): メッセージを送信 (IME 変換中は非送信)
+- Enter (入力欄)       : 改行を挿入
 - Ctrl + A (入力欄)    : 入力テキストを全選択
 
 
@@ -122,7 +122,6 @@ ZeroHop は、サーバーを設置せず同一 LAN 内で安全に連絡を取�
 - max_memory_mb (既定 16, 範囲 4〜32): 会話ログ総メモリ上限
 - sound_enabled / sound_on_login_logout / sound_on_peer_presence /
   sound_on_message: 効果音設定
-- send_on_enter (既定 true): Enter キーでの送信切替 (false で Ctrl+Enter)
 - hide_notification_preview (既定 false): トレイ通知の本文非表示
 - auto_away_minutes (既定 5, 範囲 0〜60): 自動離席までの無操作分数
 - uia_announce_incoming (既定 true): 新着メッセージおよび重要通知・

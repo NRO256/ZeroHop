@@ -32,7 +32,7 @@ pub(crate) use context_menu::{
 pub(crate) use layout::{
     ClearMainControlsArgs, apply_clear_main_controls, clear_pending_reply_and_relayout,
     create_main_controls, extract_clear_main_args, layout_main_controls, remove_main_subclasses,
-    set_input_send_on_enter, show_main_controls, sync_reply_bar,
+    show_main_controls, sync_reply_bar,
 };
 
 pub(crate) struct LvSyncArgs {

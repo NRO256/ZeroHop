@@ -26,7 +26,6 @@ pub struct LocalConfig {
     pub sound_on_login_logout: bool,
     pub sound_on_peer_presence: bool,
     pub sound_on_message: bool,
-    pub send_on_enter: bool,
     pub hide_notification_preview: bool,
     pub auto_away_minutes: u16,
     pub uia_announce_incoming: bool,
@@ -44,7 +43,6 @@ impl Default for LocalConfig {
             sound_on_login_logout: true,
             sound_on_peer_presence: true,
             sound_on_message: true,
-            send_on_enter: true,
             hide_notification_preview: false,
             auto_away_minutes: 5,
             uia_announce_incoming: true,
@@ -273,7 +271,7 @@ mod tests {
         let paths = AppPaths::from_base_dir(dir.clone());
         std::fs::write(
             paths.config_path(),
-            r#"{"udp_port": 0, "max_memory_mb": 999, "preferred_nic_ip": "not-an-ip"}"#,
+            r#"{"udp_port": 0, "max_memory_mb": 999, "preferred_nic_ip": "not-an-ip", "send_on_enter": true}"#,
         )
         .unwrap();
 
@@ -285,14 +283,7 @@ mod tests {
                 assert_eq!(cfg.max_memory_mb, MAX_MAX_MEMORY_MB);
                 assert_eq!(cfg.preferred_nic_ip, None);
                 assert!(cfg.sound_enabled);
-                assert!(cfg.send_on_enter);
             }
-            other => panic!("unexpected result: {other:?}"),
-        }
-
-        std::fs::write(paths.config_path(), r#"{"send_on_enter": false}"#).unwrap();
-        match load_config(&paths) {
-            ConfigLoadResult::Loaded(cfg) => assert!(!cfg.send_on_enter),
             other => panic!("unexpected result: {other:?}"),
         }
 

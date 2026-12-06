@@ -31,15 +31,17 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetLastInputInfo, LASTINPUTINFO};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, GetClientRect, GetMessageW, IDC_ARROW,
-    IsDialogMessageW, KillTimer, LBN_SELCHANGE, LoadCursorW, MINMAXINFO, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetMenu, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DPICHANGED, WM_GETMINMAXINFO, WM_NOTIFY, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE,
-    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW,
+    IsDialogMessageW, KillTimer, LBN_SELCHANGE, LoadCursorW, MB_ICONERROR, MB_OK, MINMAXINFO, MSG,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOW, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetMenu, SetTimer, SetWindowPos, ShowWindow,
+    TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_NOTIFY,
+    WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
+    WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -72,8 +74,8 @@ use main_view::{
     extract_clear_main_args, handle_lv_getdispinfo, handle_peer_list_selchange, jump_to_search_hit,
     layout_main_controls, open_selected_message_detail, prepare_virtual_listview_sync,
     refresh_peer_list, remove_main_subclasses, retry_selected_message, send_current_input,
-    set_input_send_on_enter, set_notice_text, show_chat_list_context_menu, show_main_controls,
-    show_mention_picker_menu, show_peer_list_context_menu, update_status_bar,
+    set_notice_text, show_chat_list_context_menu, show_main_controls, show_mention_picker_menu,
+    show_peer_list_context_menu, update_status_bar,
 };
 use menu_bar::{
     create_main_menu_bar, sync_menu_enabled_state, sync_option_menu_checks, sync_status_menu_check,
@@ -95,6 +97,8 @@ use transfer_ui::{
 
 pub(crate) const APP_NAME: &str = "ZeroHop";
 pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const PORTAL_URL: &str = "https://nro256.github.io/portal/";
+pub(crate) const RELEASES_URL: &str = "https://github.com/NRO256/ZeroHop/releases";
 
 pub(crate) const WM_APP_EVENT: u32 = WM_APP + 1;
 pub(crate) const WM_APP_OPEN_DETAIL: u32 = WM_APP + 2;
@@ -163,11 +167,12 @@ pub(crate) const IDM_ABOUT: usize = 1015;
 pub(crate) const IDM_LOCK_SCREEN: usize = 1016;
 pub(crate) const IDM_SEARCH: usize = 1017;
 pub(crate) const IDM_TOGGLE_SOUND: usize = 1018;
-pub(crate) const IDM_TOGGLE_SEND_ON_ENTER: usize = 1019;
 pub(crate) const IDM_SEND_FILE: usize = 1020;
 pub(crate) const IDM_CANCEL_FILE_TRANSFER: usize = 1021;
 pub(crate) const IDM_EXPORT_CHAT_LOG: usize = 1022;
 pub(crate) const IDM_INSERT_MENTION: usize = 1023;
+pub(crate) const IDM_OPEN_PORTAL: usize = 1024;
+pub(crate) const IDM_OPEN_RELEASES: usize = 1025;
 
 // ログイン画面コントロール ID
 pub(crate) const IDC_LOGIN_TITLE: usize = 2001;
@@ -434,7 +439,6 @@ fn handle_options_modal(hwnd: HWND) {
                 || new_cfg.tcp_port != state.config.tcp_port
                 || new_cfg.preferred_nic_ip != state.config.preferred_nic_ip;
             state.config = new_cfg.clone();
-            set_input_send_on_enter(handles.main_input_edit, state.config.send_on_enter);
             sync_option_menu_checks(handles.hmenu_main, &state.config);
             let _ = state.cmd_tx.try_send(UiCommand::UpdateConfig(new_cfg));
             if state.app_state == AppStateKind::LoggedIn {
@@ -750,7 +754,6 @@ unsafe fn handle_wm_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     let main_ctrls =
         create_main_controls(hwnd, hinst, theme.ui_font, theme.bold_font, high_contrast);
     let lock_ctrls = create_lock_controls(hwnd, hinst, theme.ui_font, theme.bold_font);
-    set_input_send_on_enter(main_ctrls.input_edit, init_box.config.send_on_enter);
 
     let (event_tx, event_rx) = std::sync::mpsc::channel();
     let hwnd_raw = hwnd as usize;
@@ -999,6 +1002,34 @@ fn clear_window_text_if_nonempty(hwnd: HWND) {
     }
 }
 
+fn open_external_url(hwnd: HWND, url: &str, err_title: &str) {
+    if with_state(|s| s.modal_open).unwrap_or(true) {
+        return;
+    }
+    let op_w = to_wide("open");
+    let url_w = to_wide(url);
+    let ret = unsafe {
+        ShellExecuteW(
+            hwnd,
+            op_w.as_ptr(),
+            url_w.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (ret as isize) <= 32 {
+        let title_w = to_wide(err_title);
+        let msg_w = to_wide(&format!(
+            "ブラウザで URL を開けませんでした (コード: {})。\n{url}",
+            ret as isize
+        ));
+        unsafe {
+            MessageBoxW(hwnd, msg_w.as_ptr(), title_w.as_ptr(), MB_OK | MB_ICONERROR);
+        }
+    }
+}
+
 fn handle_wm_command(hwnd: HWND, wparam: WPARAM) -> Option<LRESULT> {
     let id = wparam & 0xFFFF;
     let code = ((wparam >> 16) & 0xFFFF) as u32;
@@ -1092,31 +1123,6 @@ fn handle_wm_command(hwnd: HWND, wparam: WPARAM) -> Option<LRESULT> {
                 }
             });
         }
-        IDM_TOGGLE_SEND_ON_ENTER => {
-            with_ui_and_state_mut(|handles, state| {
-                if state.modal_open
-                    || !matches!(
-                        state.app_state,
-                        AppStateKind::LoggedOut | AppStateKind::LoggedIn
-                    )
-                {
-                    return;
-                }
-                state.config.send_on_enter = !state.config.send_on_enter;
-                let next = state.config.clone();
-                set_input_send_on_enter(handles.main_input_edit, next.send_on_enter);
-                sync_option_menu_checks(handles.hmenu_main, &next);
-                let _ = state.cmd_tx.try_send(UiCommand::UpdateConfig(next));
-                if state.app_state == AppStateKind::LoggedIn {
-                    let msg = if state.config.send_on_enter {
-                        "Enterキーでの送信を有効にしました。"
-                    } else {
-                        "Ctrl+Enterでの送信に切り替えました。"
-                    };
-                    set_notice_text(handles, state, msg);
-                }
-            });
-        }
         IDM_LOGOUT => handle_logout_request(hwnd),
         IDM_EXIT => handle_exit_request(hwnd),
         IDM_SHOW_DETAIL => open_selected_message_detail(hwnd),
@@ -1183,6 +1189,16 @@ fn handle_wm_command(hwnd: HWND, wparam: WPARAM) -> Option<LRESULT> {
                 |dpi| show_shortcuts_dialog(hwnd, dpi),
                 |_, _, _| {},
                 |()| {},
+            );
+        }
+        IDM_OPEN_PORTAL => {
+            open_external_url(hwnd, PORTAL_URL, "公開ポータルサイトを開けませんでした");
+        }
+        IDM_OPEN_RELEASES => {
+            open_external_url(
+                hwnd,
+                RELEASES_URL,
+                "ダウンロード・リリースページを開けませんでした",
             );
         }
         IDM_ABOUT => {

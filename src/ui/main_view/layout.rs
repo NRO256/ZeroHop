@@ -43,17 +43,22 @@ use super::super::{
 const SUBCLASS_ID_CHAT_LIST: usize = 201;
 const SUBCLASS_ID_INPUT_EDIT: usize = 202;
 
-static INPUT_SEND_ON_ENTER: AtomicBool = AtomicBool::new(true);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputEnterAction {
+    Send,
+    PassThrough,
+}
 
-pub(crate) fn set_input_send_on_enter(hwnd_input: HWND, enabled: bool) {
-    INPUT_SEND_ON_ENTER.store(enabled, Ordering::Relaxed);
-    if !hwnd_input.is_null() {
-        let cue = if enabled {
-            "メッセージを入力 (Enter で送信 / Shift+Enter で改行)"
-        } else {
-            "メッセージを入力 (Ctrl+Enter で送信)"
-        };
-        set_cue_banner(hwnd_input, cue);
+fn classify_input_enter_key(
+    ctrl_down: bool,
+    shift_down: bool,
+    alt_down: bool,
+    is_composing: bool,
+) -> InputEnterAction {
+    if !ctrl_down && shift_down && !alt_down && !is_composing {
+        InputEnterAction::Send
+    } else {
+        InputEnterAction::PassThrough
     }
 }
 
@@ -133,7 +138,6 @@ unsafe extern "system" fn input_edit_subclass_proc(
 ) -> LRESULT {
     let res = catch_unwind(AssertUnwindSafe(|| unsafe {
         static IME_COMPOSING: AtomicBool = AtomicBool::new(false);
-        static SUPPRESS_NEXT_LF: AtomicBool = AtomicBool::new(false);
         static SUPPRESS_NEXT_CR: AtomicBool = AtomicBool::new(false);
 
         match msg {
@@ -145,38 +149,26 @@ unsafe extern "system" fn input_edit_subclass_proc(
             }
             WM_KILLFOCUS => {
                 IME_COMPOSING.store(false, Ordering::Relaxed);
-                SUPPRESS_NEXT_LF.store(false, Ordering::Relaxed);
                 SUPPRESS_NEXT_CR.store(false, Ordering::Relaxed);
             }
             WM_KEYDOWN => {
                 let ctrl_down = (GetKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0;
                 let shift_down = (GetKeyState(i32::from(VK_SHIFT)) as u16 & 0x8000) != 0;
                 let alt_down = (GetKeyState(i32::from(VK_MENU)) as u16 & 0x8000) != 0;
-                let send_on_enter = INPUT_SEND_ON_ENTER.load(Ordering::Relaxed);
                 let is_composing = IME_COMPOSING.load(Ordering::Relaxed);
 
-                if wparam == usize::from(VK_RETURN) {
-                    if !send_on_enter && ctrl_down && !alt_down {
-                        SUPPRESS_NEXT_LF.store(true, Ordering::Relaxed);
-                        if !is_composing {
-                            let parent = ref_data as HWND;
-                            if !parent.is_null() {
-                                PostMessageW(parent, WM_COMMAND, IDC_MAIN_SEND_BTN, hwnd as LPARAM);
-                            }
-                        }
-                        return 0;
-                    }
-                    if send_on_enter && !ctrl_down && !shift_down && !alt_down {
-                        if is_composing {
-                            return DefSubclassProc(hwnd, msg, wparam, lparam);
-                        }
-                        SUPPRESS_NEXT_CR.store(true, Ordering::Relaxed);
+                if wparam == usize::from(VK_RETURN)
+                    && classify_input_enter_key(ctrl_down, shift_down, alt_down, is_composing)
+                        == InputEnterAction::Send
+                {
+                    SUPPRESS_NEXT_CR.store(true, Ordering::Relaxed);
+                    if (lparam & (1 << 30)) == 0 {
                         let parent = ref_data as HWND;
                         if !parent.is_null() {
                             PostMessageW(parent, WM_COMMAND, IDC_MAIN_SEND_BTN, hwnd as LPARAM);
                         }
-                        return 0;
                     }
+                    return 0;
                 }
                 if wparam == usize::from(VK_ESCAPE) && !ctrl_down && !shift_down && !alt_down {
                     let parent = ref_data as HWND;
@@ -191,13 +183,9 @@ unsafe extern "system" fn input_edit_subclass_proc(
                 }
             }
             WM_KEYUP if wparam == usize::from(VK_RETURN) => {
-                SUPPRESS_NEXT_LF.store(false, Ordering::Relaxed);
                 SUPPRESS_NEXT_CR.store(false, Ordering::Relaxed);
             }
             WM_CHAR => {
-                if wparam == 0x0A && SUPPRESS_NEXT_LF.swap(false, Ordering::Relaxed) {
-                    return 0;
-                }
                 if wparam == 0x0D && SUPPRESS_NEXT_CR.swap(false, Ordering::Relaxed) {
                     return 0;
                 }
@@ -357,7 +345,7 @@ pub(crate) fn create_main_controls(
     }
     set_cue_banner(
         input_edit,
-        "メッセージを入力 (Enter で送信 / Shift+Enter で改行)",
+        "メッセージを入力 (Shift+Enter で送信 / Enter で改行)",
     );
 
     let send_btn = create_child_control(&ChildControlSpec::new(
@@ -666,7 +654,35 @@ pub(crate) fn apply_clear_main_controls(args: ClearMainControlsArgs) {
 
 #[cfg(test)]
 mod tests {
-    use super::compute_chat_list_column_widths;
+    use super::{InputEnterAction, classify_input_enter_key, compute_chat_list_column_widths};
+
+    #[test]
+    fn classify_input_enter_key_sends_only_on_shift_enter_outside_ime() {
+        assert_eq!(
+            classify_input_enter_key(false, false, false, false),
+            InputEnterAction::PassThrough
+        );
+        assert_eq!(
+            classify_input_enter_key(false, true, false, false),
+            InputEnterAction::Send
+        );
+        assert_eq!(
+            classify_input_enter_key(false, true, false, true),
+            InputEnterAction::PassThrough
+        );
+        assert_eq!(
+            classify_input_enter_key(true, false, false, false),
+            InputEnterAction::PassThrough
+        );
+        assert_eq!(
+            classify_input_enter_key(true, true, false, false),
+            InputEnterAction::PassThrough
+        );
+        assert_eq!(
+            classify_input_enter_key(false, true, true, false),
+            InputEnterAction::PassThrough
+        );
+    }
 
     #[test]
     fn compute_chat_list_column_widths_expands_message_col_and_respects_min() {

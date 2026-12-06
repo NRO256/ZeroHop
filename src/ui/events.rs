@@ -26,8 +26,8 @@ use super::login_view::{
 };
 use super::main_view::{
     LvSyncArgs, apply_clear_main_controls, apply_virtual_listview_sync, clear_unread_for_thread,
-    extract_clear_main_args, prepare_virtual_listview_sync, refresh_peer_list,
-    set_input_send_on_enter, set_notice_text, show_main_controls, update_status_bar,
+    extract_clear_main_args, prepare_virtual_listview_sync, refresh_peer_list, set_notice_text,
+    show_main_controls, update_status_bar,
 };
 use super::menu_bar::{sync_menu_enabled_state, sync_option_menu_checks, sync_status_menu_check};
 use super::sound::{SoundEvent, play_logout_on_exit_sync, play_sound_if_allowed};
@@ -160,7 +160,6 @@ fn handle_login_succeeded(
         sync_menu_enabled_state(handles.hmenu_main, AppStateKind::LoggedIn);
         sync_status_menu_check(handles.hmenu_status, state.status);
         sync_option_menu_checks(handles.hmenu_main, &state.config);
-        set_input_send_on_enter(handles.main_input_edit, state.config.send_on_enter);
         show_main_controls(handles, true);
         refresh_peer_list(handles, state);
         sync_file_transfer_button(handles, state);

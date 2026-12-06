@@ -23,19 +23,19 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, EM_SETLIMITTEXT};
+use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, EM_SETLIMITTEXT, EM_SETSEL};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DC_HASDEFID, DM_GETDEFID, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA,
-    GetMessageW, GetWindowLongPtrW, IDC_ARROW, IDCANCEL, IDOK, IDYES, IsDialogMessageW,
-    LoadCursorW, MB_DEFBUTTON2, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, MessageBoxW,
-    PostQuitMessage, RegisterClassExW, SW_SHOW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_KEYDOWN, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
+    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, IDC_ARROW, IDCANCEL, IDOK, IDYES,
+    IsDialogMessageW, LoadCursorW, MB_DEFBUTTON2, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO,
+    MSG, MessageBoxW, PostQuitMessage, RegisterClassExW, SW_SHOW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -54,6 +54,7 @@ const CLIPBOARD_OPEN_RETRY_DELAY_MS: u64 = 15;
 const IDC_DLG_INFO_BODY: usize = 4401;
 const IDC_DLG_INFO_COPY: usize = 4402;
 const IDC_DLG_INFO_STATUS: usize = 4403;
+const IDC_DLG_ABOUT_INFO: usize = 4410;
 
 fn retry_open_clipboard_with(
     max_attempts: usize,
@@ -684,8 +685,8 @@ pub(crate) fn show_shortcuts_dialog(parent: HWND, dpi: u32) {
   Shift+F10 / Apps / 右クリック : 会話一覧・接続先一覧のコンテキストメニューを開く\n\
   Esc（詳細画面上）    : 詳細ダイアログを閉じて直前選択行へフォーカス復帰\n\
   Esc（入力欄・返信中）: 返信先指定を解除\n\
-  Enter（入力欄）      : 既定設定時のメッセージ送信（Shift+Enter で改行、IME変換中は非送信）\n\
-  Ctrl + Enter（入力欄）: 「Enterキーで送信」無効時の送信（Enter のみは改行）\n\
+  Shift + Enter（入力欄）: メッセージを送信（IME変換中は非送信）\n\
+  Enter（入力欄）        : 改行を挿入\n\
   Ctrl + A（入力欄）   : 入力テキストを全選択";
     show_readonly_info_modal(
         parent,
@@ -701,32 +702,67 @@ pub(crate) fn show_shortcuts_dialog(parent: HWND, dpi: u32) {
     );
 }
 
+pub(crate) fn build_about_info_text() -> String {
+    let authors = env!("CARGO_PKG_AUTHORS");
+    format!(
+        "ソフトウェア名: {APP_NAME}\r\n\
+         バージョン: v{APP_VERSION}\r\n\
+         ライセンス: MIT License\r\n\
+         作成者: {authors}"
+    )
+}
+
+struct AboutHandler;
+
+impl ModalHandler for AboutHandler {
+    fn default_button_id(&self) -> i32 {
+        IDOK
+    }
+
+    fn on_command(&mut self, _dlg: HWND, id: usize, code: u32) -> ModalSignal {
+        if code != BN_CLICKED && id != IDOK as usize && id != IDCANCEL as usize {
+            return ModalSignal::Continue;
+        }
+        if id == IDOK as usize || id == IDCANCEL as usize {
+            ModalSignal::Close
+        } else {
+            ModalSignal::Continue
+        }
+    }
+}
+
 pub(crate) fn show_about_dialog(parent: HWND, dpi: u32) {
-    let text = format!(
-        "{APP_NAME} v{APP_VERSION}\n\
-         作成者: NRO / Antigravity\n\
-         ライセンス: MIT License\n\n\
-         [セキュリティ・ゼロパーシステンス方針]\n\
-         - 会話履歴、パスワード、暗号鍵、表示名、ピア情報はディスクへ一切保存しません。\n\
-         - UDP/TCP の全パケットをルーム派生鍵で ChaCha20-Poly1305 AEAD 認証・暗号化します。\n\
-         - ログアウト・終了時および異常終了時はメモリをゼロクリアします。\n\n\
-         [暗号仕様およびOS仕様上の留意事項]\n\
-         - ルーム共通パスワードによる静的共有鍵方式のため、前方秘匿性（Forward Secrecy）はありません。\n\
-         - パスワードが漏洩した場合、事前にキャプチャされた過去の暗号化通信も復号され得ます。\n\
-         - 同一ルーム内の全メンバーが同じ共通鍵を保持するため、メンバー間の表示名詐称を暗号学的には識別できません。\n\
-         - 信頼できるメンバー間で推測困難な 12文字以上のパスワードを使用し、定期的な変更を推奨します。\n\
-         - 休止状態 (hiberfil.sys)、OS によるページング、管理者メモリダンプ、および手動コピーしたクリップボード履歴はアプリ単体で完全遮断できません。"
-    );
-    show_readonly_info_modal(
+    let info_text = build_about_info_text();
+    let _ = run_modal_dialog(
         parent,
-        ReadonlyInfoDialogArgs {
-            title: "バージョン情報 - ZeroHop",
-            text: &text,
-            allow_copy: false,
-            use_mono: false,
-            width_96: 590,
-            height_96: 420,
-            dpi,
+        "バージョン情報 - ZeroHop",
+        420,
+        200,
+        dpi,
+        |dlg, hinst, ui_font, _| {
+            let s = |v| scale_dpi(v, dpi);
+            let hwnd_info = create_edit(
+                dlg,
+                hinst,
+                ui_font,
+                IDC_DLG_ABOUT_INFO,
+                &info_text,
+                (ES_MULTILINE as u32) | (ES_READONLY as u32) | (ES_AUTOHSCROLL as u32),
+                (s(16), s(14), s(372), s(92)),
+            );
+            unsafe {
+                SendMessageW(hwnd_info, EM_SETSEL, 0, 0);
+            }
+            let _btn_ok = create_button(
+                dlg,
+                hinst,
+                ui_font,
+                IDOK as usize,
+                "OK",
+                true,
+                (s(298), s(118), s(90), s(30)),
+            );
+            (AboutHandler, hwnd_info)
         },
     );
 }
@@ -844,7 +880,18 @@ pub(crate) fn confirm_file_offer_dialog(
 mod tests {
     use std::time::Duration;
 
-    use super::retry_open_clipboard_with;
+    use super::{APP_VERSION, build_about_info_text, retry_open_clipboard_with};
+
+    #[test]
+    fn about_info_text_contains_required_fields_only() {
+        let info = build_about_info_text();
+        assert!(info.contains("ソフトウェア名: ZeroHop"));
+        assert!(info.contains(&format!("バージョン: v{APP_VERSION}")));
+        assert!(info.contains("ライセンス: MIT License"));
+        assert!(info.contains("作成者: NRO / Antigravity"));
+        assert!(!info.contains("セキュリティ"));
+        assert!(!info.contains("http"));
+    }
 
     #[test]
     fn retry_open_clipboard_with_succeeds_immediately_and_after_transient_locks() {
