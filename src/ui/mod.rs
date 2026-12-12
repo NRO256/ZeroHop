@@ -30,18 +30,21 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetLastInputInfo, LASTINPUTINFO};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, GetLastInputInfo, LASTINPUTINFO, SetFocus, VK_CONTROL, VK_MENU,
+    VK_SHIFT, VK_TAB,
+};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, GetClientRect, GetMessageW, IDC_ARROW,
-    IsDialogMessageW, KillTimer, LBN_SELCHANGE, LoadCursorW, MB_ICONERROR, MB_OK, MINMAXINFO, MSG,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOW, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetMenu, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_NOTIFY,
-    WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
-    WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, GetClientRect, GetMessageW,
+    GetNextDlgTabItem, IDC_ARROW, IsDialogMessageW, KillTimer, LBN_SELCHANGE, LoadCursorW,
+    MB_ICONERROR, MB_OK, MINMAXINFO, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetMenu,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP,
+    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DPICHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NOTIFY, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -1394,6 +1397,43 @@ unsafe extern "system" fn main_wnd_proc(
     })
 }
 
+fn handle_main_input_tab_escape(hwnd: HWND, msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN && msg.message != WM_CHAR {
+        return false;
+    }
+    let input_edit = with_ui_and_state(|handles, state| {
+        (state.app_state == AppStateKind::LoggedIn).then_some(handles.main_input_edit)
+    })
+    .flatten();
+    let Some(input_edit) = input_edit else {
+        return false;
+    };
+    let focus = unsafe { GetFocus() };
+    if focus != input_edit && msg.hwnd != input_edit {
+        return false;
+    }
+
+    let ctrl = (unsafe { GetKeyState(i32::from(VK_CONTROL)) } as u16 & 0x8000) != 0;
+    let shift = (unsafe { GetKeyState(i32::from(VK_SHIFT)) } as u16 & 0x8000) != 0;
+    let alt = (unsafe { GetKeyState(i32::from(VK_MENU)) } as u16 & 0x8000) != 0;
+    let is_composing = main_view::is_input_ime_composing();
+
+    if msg.message == WM_KEYDOWN
+        && msg.wParam == usize::from(VK_TAB)
+        && let main_view::InputTabAction::MoveFocus { shift } =
+            main_view::classify_input_tab_key(ctrl, shift, alt, is_composing)
+    {
+        unsafe {
+            let next = GetNextDlgTabItem(hwnd, input_edit, i32::from(shift));
+            if !next.is_null() {
+                SetFocus(next);
+            }
+        }
+        return true;
+    }
+    msg.message == WM_CHAR && msg.wParam == 0x09 && !ctrl && !alt && !is_composing
+}
+
 pub(crate) fn run_app(
     paths: AppPaths,
     initial_config: LocalConfig,
@@ -1470,7 +1510,10 @@ pub(crate) fn run_app(
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&raw mut msg, null_mut(), 0, 0) > 0 {
-            if !handle_global_shortcut(hwnd, &msg) && IsDialogMessageW(hwnd, &raw const msg) == 0 {
+            if !handle_main_input_tab_escape(hwnd, &msg)
+                && !handle_global_shortcut(hwnd, &msg)
+                && IsDialogMessageW(hwnd, &raw const msg) == 0
+            {
                 TranslateMessage(&raw const msg);
                 DispatchMessageW(&raw const msg);
             }

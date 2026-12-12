@@ -14,14 +14,14 @@ use windows_sys::Win32::UI::Controls::{
     LVS_SHOWSELALWAYS, LVS_SINGLESEL, SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW, WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT,
+    GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BS_PUSHBUTTON, CreateWindowExW, DLGC_WANTMESSAGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_READONLY, ES_WANTRETURN, GWL_STYLE, GetClientRect, GetWindowLongPtrW, LB_RESETCONTENT,
-    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, MSG, MoveWindow, PostMessageW, SW_HIDE, SW_SHOW,
-    SendMessageW, SetWindowTextW, ShowWindow, WM_CHAR, WM_COMMAND, WM_GETDLGCODE,
+    ES_READONLY, ES_WANTRETURN, GWL_STYLE, GetClientRect, GetNextDlgTabItem, GetWindowLongPtrW,
+    LB_RESETCONTENT, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, MSG, MoveWindow, PostMessageW, SW_HIDE,
+    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WM_CHAR, WM_COMMAND, WM_GETDLGCODE,
     WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_SETFONT,
     WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -43,9 +43,21 @@ use super::super::{
 const SUBCLASS_ID_CHAT_LIST: usize = 201;
 const SUBCLASS_ID_INPUT_EDIT: usize = 202;
 
+static INPUT_IME_COMPOSING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_input_ime_composing() -> bool {
+    INPUT_IME_COMPOSING.load(Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InputEnterAction {
     Send,
+    PassThrough,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputTabAction {
+    MoveFocus { shift: bool },
     PassThrough,
 }
 
@@ -59,6 +71,19 @@ fn classify_input_enter_key(
         InputEnterAction::Send
     } else {
         InputEnterAction::PassThrough
+    }
+}
+
+pub(crate) fn classify_input_tab_key(
+    ctrl_down: bool,
+    shift_down: bool,
+    alt_down: bool,
+    is_composing: bool,
+) -> InputTabAction {
+    if !ctrl_down && !alt_down && !is_composing {
+        InputTabAction::MoveFocus { shift: shift_down }
+    } else {
+        InputTabAction::PassThrough
     }
 }
 
@@ -137,26 +162,41 @@ unsafe extern "system" fn input_edit_subclass_proc(
     ref_data: usize,
 ) -> LRESULT {
     let res = catch_unwind(AssertUnwindSafe(|| unsafe {
-        static IME_COMPOSING: AtomicBool = AtomicBool::new(false);
         static SUPPRESS_NEXT_CR: AtomicBool = AtomicBool::new(false);
+        static SUPPRESS_NEXT_TAB: AtomicBool = AtomicBool::new(false);
 
         match msg {
             WM_IME_STARTCOMPOSITION => {
-                IME_COMPOSING.store(true, Ordering::Relaxed);
+                INPUT_IME_COMPOSING.store(true, Ordering::Relaxed);
             }
             WM_IME_ENDCOMPOSITION => {
-                IME_COMPOSING.store(false, Ordering::Relaxed);
+                INPUT_IME_COMPOSING.store(false, Ordering::Relaxed);
             }
             WM_KILLFOCUS => {
-                IME_COMPOSING.store(false, Ordering::Relaxed);
+                INPUT_IME_COMPOSING.store(false, Ordering::Relaxed);
                 SUPPRESS_NEXT_CR.store(false, Ordering::Relaxed);
+                SUPPRESS_NEXT_TAB.store(false, Ordering::Relaxed);
             }
             WM_KEYDOWN => {
                 let ctrl_down = (GetKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0;
                 let shift_down = (GetKeyState(i32::from(VK_SHIFT)) as u16 & 0x8000) != 0;
                 let alt_down = (GetKeyState(i32::from(VK_MENU)) as u16 & 0x8000) != 0;
-                let is_composing = IME_COMPOSING.load(Ordering::Relaxed);
+                let is_composing = INPUT_IME_COMPOSING.load(Ordering::Relaxed);
 
+                if wparam == usize::from(VK_TAB)
+                    && let InputTabAction::MoveFocus { shift } =
+                        classify_input_tab_key(ctrl_down, shift_down, alt_down, is_composing)
+                {
+                    SUPPRESS_NEXT_TAB.store(true, Ordering::Relaxed);
+                    let parent = ref_data as HWND;
+                    if !parent.is_null() {
+                        let next = GetNextDlgTabItem(parent, hwnd, i32::from(shift));
+                        if !next.is_null() {
+                            SetFocus(next);
+                        }
+                    }
+                    return 0;
+                }
                 if wparam == usize::from(VK_RETURN)
                     && classify_input_enter_key(ctrl_down, shift_down, alt_down, is_composing)
                         == InputEnterAction::Send
@@ -185,7 +225,19 @@ unsafe extern "system" fn input_edit_subclass_proc(
             WM_KEYUP if wparam == usize::from(VK_RETURN) => {
                 SUPPRESS_NEXT_CR.store(false, Ordering::Relaxed);
             }
+            WM_KEYUP if wparam == usize::from(VK_TAB) => {
+                SUPPRESS_NEXT_TAB.store(false, Ordering::Relaxed);
+            }
             WM_CHAR => {
+                if wparam == 0x09 {
+                    let ctrl_down = (GetKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0;
+                    let alt_down = (GetKeyState(i32::from(VK_MENU)) as u16 & 0x8000) != 0;
+                    if SUPPRESS_NEXT_TAB.swap(false, Ordering::Relaxed)
+                        || (!ctrl_down && !alt_down && !INPUT_IME_COMPOSING.load(Ordering::Relaxed))
+                    {
+                        return 0;
+                    }
+                }
                 if wparam == 0x0D && SUPPRESS_NEXT_CR.swap(false, Ordering::Relaxed) {
                     return 0;
                 }
@@ -654,7 +706,34 @@ pub(crate) fn apply_clear_main_controls(args: ClearMainControlsArgs) {
 
 #[cfg(test)]
 mod tests {
-    use super::{InputEnterAction, classify_input_enter_key, compute_chat_list_column_widths};
+    use super::{
+        InputEnterAction, InputTabAction, classify_input_enter_key, classify_input_tab_key,
+        compute_chat_list_column_widths,
+    };
+
+    #[test]
+    fn classify_input_tab_key_moves_focus_only_without_ctrl_alt_or_ime() {
+        assert_eq!(
+            classify_input_tab_key(false, false, false, false),
+            InputTabAction::MoveFocus { shift: false }
+        );
+        assert_eq!(
+            classify_input_tab_key(false, true, false, false),
+            InputTabAction::MoveFocus { shift: true }
+        );
+        assert_eq!(
+            classify_input_tab_key(true, false, false, false),
+            InputTabAction::PassThrough
+        );
+        assert_eq!(
+            classify_input_tab_key(false, false, true, false),
+            InputTabAction::PassThrough
+        );
+        assert_eq!(
+            classify_input_tab_key(false, false, false, true),
+            InputTabAction::PassThrough
+        );
+    }
 
     #[test]
     fn classify_input_enter_key_sends_only_on_shift_enter_outside_ime() {

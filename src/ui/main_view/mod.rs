@@ -30,9 +30,10 @@ pub(crate) use context_menu::{
     show_chat_list_context_menu, show_mention_picker_menu, show_peer_list_context_menu,
 };
 pub(crate) use layout::{
-    ClearMainControlsArgs, apply_clear_main_controls, clear_pending_reply_and_relayout,
-    create_main_controls, extract_clear_main_args, layout_main_controls, remove_main_subclasses,
-    show_main_controls, sync_reply_bar,
+    ClearMainControlsArgs, InputTabAction, apply_clear_main_controls, classify_input_tab_key,
+    clear_pending_reply_and_relayout, create_main_controls, extract_clear_main_args,
+    is_input_ime_composing, layout_main_controls, remove_main_subclasses, show_main_controls,
+    sync_reply_bar,
 };
 
 pub(crate) struct LvSyncArgs {

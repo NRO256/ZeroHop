@@ -24,18 +24,21 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, EM_SETLIMITTEXT, EM_SETSEL};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT, VK_TAB,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DC_HASDEFID, DM_GETDEFID, DefWindowProcW,
     DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
-    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, IDC_ARROW, IDCANCEL, IDOK, IDYES,
-    IsDialogMessageW, LoadCursorW, MB_DEFBUTTON2, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO,
-    MSG, MessageBoxW, PostQuitMessage, RegisterClassExW, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    GWL_STYLE, GWLP_USERDATA, GetClassNameW, GetMessageW, GetNextDlgTabItem, GetWindowLongPtrW,
+    IDC_ARROW, IDCANCEL, IDOK, IDYES, IsDialogMessageW, LoadCursorW, MB_DEFBUTTON2,
+    MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, MessageBoxW, PostQuitMessage,
+    RegisterClassExW, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindow, TranslateMessage, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_KEYDOWN, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -216,6 +219,59 @@ fn ensure_modal_class_registered<H: ModalHandler>(hinst: HANDLE) -> Vec<u16> {
     cls_w
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModalEditKeyAction {
+    EscapeTab { shift: bool },
+    SelectAll,
+    SuppressChar,
+    PassThrough,
+}
+
+fn classify_modal_edit_message(
+    msg: u32,
+    wparam: usize,
+    is_edit: bool,
+    is_multiline_edit: bool,
+    ctrl_down: bool,
+    shift_down: bool,
+    alt_down: bool,
+) -> ModalEditKeyAction {
+    if msg == WM_KEYDOWN {
+        if is_multiline_edit && wparam == usize::from(VK_TAB) && !ctrl_down && !alt_down {
+            return ModalEditKeyAction::EscapeTab { shift: shift_down };
+        }
+        if is_edit && ctrl_down && !alt_down && wparam == b'A' as usize {
+            return ModalEditKeyAction::SelectAll;
+        }
+    } else if msg == WM_CHAR {
+        if is_multiline_edit && wparam == 0x09 && !ctrl_down && !alt_down {
+            return ModalEditKeyAction::SuppressChar;
+        }
+        if is_edit && wparam == 0x01 && ctrl_down && !alt_down {
+            return ModalEditKeyAction::SuppressChar;
+        }
+    }
+    ModalEditKeyAction::PassThrough
+}
+
+unsafe fn inspect_edit_control(hwnd: HWND) -> (bool, bool) {
+    if hwnd.is_null() {
+        return (false, false);
+    }
+    let mut cls_buf = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32) };
+    if len <= 0 {
+        return (false, false);
+    }
+    let cls_name = String::from_utf16_lossy(&cls_buf[..len as usize]);
+    if !cls_name.eq_ignore_ascii_case("EDIT") {
+        return (false, false);
+    }
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let is_multiline = (style & (ES_MULTILINE as u32)) != 0;
+    (true, is_multiline)
+}
+
 fn run_modal_dialog<H: ModalHandler>(
     parent: HWND,
     title: &str,
@@ -285,6 +341,41 @@ fn run_modal_dialog<H: ModalHandler>(
             if msg.message == WM_KEYDOWN && msg.wParam == usize::from(VK_ESCAPE) {
                 env.done.set(true);
                 break;
+            }
+            if msg.message == WM_KEYDOWN || msg.message == WM_CHAR {
+                let focus = GetFocus();
+                let target = if !focus.is_null() { focus } else { msg.hwnd };
+                let (is_edit, is_multiline_edit) = inspect_edit_control(target);
+                if is_edit {
+                    let ctrl_down = (GetKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0;
+                    let shift_down = (GetKeyState(i32::from(VK_SHIFT)) as u16 & 0x8000) != 0;
+                    let alt_down = (GetKeyState(i32::from(VK_MENU)) as u16 & 0x8000) != 0;
+                    match classify_modal_edit_message(
+                        msg.message,
+                        msg.wParam,
+                        is_edit,
+                        is_multiline_edit,
+                        ctrl_down,
+                        shift_down,
+                        alt_down,
+                    ) {
+                        ModalEditKeyAction::EscapeTab { shift } => {
+                            let next = GetNextDlgTabItem(dlg, target, i32::from(shift));
+                            if !next.is_null() {
+                                SetFocus(next);
+                            }
+                            continue;
+                        }
+                        ModalEditKeyAction::SelectAll => {
+                            SendMessageW(target, EM_SETSEL, 0, -1);
+                            continue;
+                        }
+                        ModalEditKeyAction::SuppressChar => {
+                            continue;
+                        }
+                        ModalEditKeyAction::PassThrough => {}
+                    }
+                }
             }
             if IsDialogMessageW(dlg, &raw const msg) == 0 {
                 TranslateMessage(&raw const msg);
@@ -880,7 +971,110 @@ pub(crate) fn confirm_file_offer_dialog(
 mod tests {
     use std::time::Duration;
 
-    use super::{APP_VERSION, build_about_info_text, retry_open_clipboard_with};
+    use super::{
+        APP_VERSION, ModalEditKeyAction, build_about_info_text, classify_modal_edit_message,
+        retry_open_clipboard_with,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_KEYDOWN};
+
+    #[test]
+    fn classify_modal_edit_message_handles_multiline_tab_escape_and_ctrl_a() {
+        // 複数行 EDIT での Tab / Shift+Tab（Ctrl・Alt 非押下）はフォーカス脱出
+        assert_eq!(
+            classify_modal_edit_message(
+                WM_KEYDOWN,
+                usize::from(VK_TAB),
+                true,
+                true,
+                false,
+                false,
+                false
+            ),
+            ModalEditKeyAction::EscapeTab { shift: false }
+        );
+        assert_eq!(
+            classify_modal_edit_message(
+                WM_KEYDOWN,
+                usize::from(VK_TAB),
+                true,
+                true,
+                false,
+                true,
+                false
+            ),
+            ModalEditKeyAction::EscapeTab { shift: true }
+        );
+        // Ctrl や Alt 併用時は脱出しない
+        assert_eq!(
+            classify_modal_edit_message(
+                WM_KEYDOWN,
+                usize::from(VK_TAB),
+                true,
+                true,
+                true,
+                false,
+                false
+            ),
+            ModalEditKeyAction::PassThrough
+        );
+        assert_eq!(
+            classify_modal_edit_message(
+                WM_KEYDOWN,
+                usize::from(VK_TAB),
+                true,
+                true,
+                false,
+                false,
+                true
+            ),
+            ModalEditKeyAction::PassThrough
+        );
+        // 単一行 EDIT の Tab は標準ダイアログ処理へ委譲
+        assert_eq!(
+            classify_modal_edit_message(
+                WM_KEYDOWN,
+                usize::from(VK_TAB),
+                true,
+                false,
+                false,
+                false,
+                false
+            ),
+            ModalEditKeyAction::PassThrough
+        );
+        // 複数行 EDIT の WM_CHAR(0x09) 抑止
+        assert_eq!(
+            classify_modal_edit_message(WM_CHAR, 0x09, true, true, false, false, false),
+            ModalEditKeyAction::SuppressChar
+        );
+        // EDIT での Ctrl+A 全選択と WM_CHAR(0x01) 抑止（単一行・複数行の両方）
+        assert_eq!(
+            classify_modal_edit_message(WM_KEYDOWN, b'A' as usize, true, false, true, false, false),
+            ModalEditKeyAction::SelectAll
+        );
+        assert_eq!(
+            classify_modal_edit_message(WM_KEYDOWN, b'A' as usize, true, true, true, false, false),
+            ModalEditKeyAction::SelectAll
+        );
+        assert_eq!(
+            classify_modal_edit_message(WM_CHAR, 0x01, true, true, true, false, false),
+            ModalEditKeyAction::SuppressChar
+        );
+        // 非 EDIT コントロールでは何もしない
+        assert_eq!(
+            classify_modal_edit_message(
+                WM_KEYDOWN,
+                b'A' as usize,
+                false,
+                false,
+                true,
+                false,
+                false
+            ),
+            ModalEditKeyAction::PassThrough
+        );
+    }
 
     #[test]
     fn about_info_text_contains_required_fields_only() {

@@ -1,4 +1,4 @@
-# ZeroHop v0.6.1
+# ZeroHop v1.0.0
 
 Windows 11 向けの軽量・ポータブル・ゼロパーシステンス暗号化 P2P LAN メッセンジャーです。
 
