@@ -6,8 +6,9 @@ use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, ES_AUTOHSCROLL, ES_PASSWORD, MoveWindow, SW_HIDE, SW_SHOW,
-    SendMessageW, SetWindowTextW, ShowWindow, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP,
+    BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, ES_AUTOHSCROLL, ES_PASSWORD, MoveWindow, SW_HIDE,
+    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_EX_TRANSPARENT, WS_TABSTOP,
 };
 use zeroize::Zeroizing;
 
@@ -17,12 +18,13 @@ use super::a11y::{focus_control, safe_disable_window, set_cue_banner};
 use super::state_helpers::{UiHandles, with_ui_and_state_mut};
 use super::theme::scale_dpi;
 use super::{
-    ChildControlSpec, ControlClass, IDC_LOCK_GUIDE, IDC_LOCK_LOGOUT_BTN, IDC_LOCK_PASS_EDIT,
-    IDC_LOCK_PASS_LABEL, IDC_LOCK_STATUS, IDC_LOCK_TITLE, IDC_LOCK_UNLOCK_BTN,
+    ChildControlSpec, ControlClass, IDC_LOCK_CARD, IDC_LOCK_GUIDE, IDC_LOCK_LOGOUT_BTN,
+    IDC_LOCK_PASS_EDIT, IDC_LOCK_PASS_LABEL, IDC_LOCK_STATUS, IDC_LOCK_TITLE, IDC_LOCK_UNLOCK_BTN,
     create_child_control, read_window_text_zeroizing, to_wide,
 };
 
 pub(crate) struct LockControlHandles {
+    pub card: HWND,
     pub title: HWND,
     pub guide: HWND,
     pub pass_label: HWND,
@@ -39,7 +41,20 @@ pub(crate) fn create_lock_controls(
     title_font: HFONT,
 ) -> LockControlHandles {
     let static_style = WS_CHILD | SS_LEFT | SS_NOPREFIX;
+    let label_style = WS_CHILD | SS_LEFT;
 
+    let card = create_child_control(
+        &ChildControlSpec::new(
+            hwnd_parent,
+            hinst,
+            ControlClass::Str("BUTTON"),
+            "",
+            WS_CHILD | (BS_GROUPBOX as u32),
+            IDC_LOCK_CARD,
+            ui_font,
+        )
+        .with_ex_style(WS_EX_TRANSPARENT),
+    );
     let title = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
@@ -63,7 +78,7 @@ pub(crate) fn create_lock_controls(
         hinst,
         ControlClass::Str("STATIC"),
         "パスワード(&P):",
-        static_style,
+        label_style,
         IDC_LOCK_PASS_LABEL,
         ui_font,
     ));
@@ -113,6 +128,7 @@ pub(crate) fn create_lock_controls(
     ));
 
     LockControlHandles {
+        card,
         title,
         guide,
         pass_label,
@@ -125,11 +141,23 @@ pub(crate) fn create_lock_controls(
 
 pub(crate) fn layout_lock_controls(handles: &UiHandles, client_w: i32, client_h: i32, dpi: u32) {
     let s = |v| scale_dpi(v, dpi);
-    let card_w = s(440).min((client_w - s(48)).max(s(280)));
-    let x = ((client_w - card_w) / 2).max(s(20));
-    let mut y = ((client_h - s(240)) / 2).max(s(28));
+    let card_w = s(440).min((client_w - s(88)).max(s(280)));
+    let x = ((client_w - card_w) / 2).max(s(36));
+    let total_h = s(266);
+    let mut y = ((client_h - total_h) / 2).max(s(36));
+    let pad_x = s(28);
+    let pad_top = s(22);
+    let pad_bottom = s(18);
 
     unsafe {
+        MoveWindow(
+            handles.lock_card,
+            x - pad_x,
+            y - pad_top,
+            card_w + pad_x * 2,
+            total_h + pad_top + pad_bottom,
+            1,
+        );
         MoveWindow(handles.lock_title, x, y, card_w, s(32), 1);
         y += s(40);
         MoveWindow(handles.lock_guide, x, y, card_w, s(40), 1);

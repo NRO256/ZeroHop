@@ -30,6 +30,12 @@ pub struct LocalConfig {
     pub auto_away_minutes: u16,
     pub uia_announce_incoming: bool,
     pub auto_logout_on_lock_minutes: u16,
+    pub window_x: Option<i32>,
+    pub window_y: Option<i32>,
+    pub window_width: Option<i32>,
+    pub window_height: Option<i32>,
+    pub window_maximized: bool,
+    pub peer_pane_width: Option<i32>,
 }
 
 impl Default for LocalConfig {
@@ -47,6 +53,12 @@ impl Default for LocalConfig {
             auto_away_minutes: 5,
             uia_announce_incoming: true,
             auto_logout_on_lock_minutes: 30,
+            window_x: None,
+            window_y: None,
+            window_width: None,
+            window_height: None,
+            window_maximized: false,
+            peer_pane_width: None,
         }
     }
 }
@@ -71,6 +83,10 @@ impl LocalConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.parse::<IpAddr>().is_ok())
             .map(ToString::to_string);
+
+        self.window_width = self.window_width.map(|w| w.clamp(720, 7680));
+        self.window_height = self.window_height.map(|h| h.clamp(500, 4320));
+        self.peer_pane_width = self.peer_pane_width.map(|w| w.clamp(160, 600));
     }
 
     pub fn max_total_log_bytes(&self) -> usize {

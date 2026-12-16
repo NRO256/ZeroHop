@@ -23,21 +23,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LB_RESETCONTENT, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, MSG, MoveWindow, PostMessageW, SW_HIDE,
     SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WM_CHAR, WM_COMMAND, WM_GETDLGCODE,
     WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_SETFONT,
-    WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use zeroize::Zeroize;
 
 use zerohop::app::state::AppStateKind;
 
-use super::super::a11y::{focus_control, set_cue_banner};
+use super::super::a11y::focus_control;
 use super::super::state_helpers::{UiHandles, UiState, with_ui_and_state_mut};
 use super::super::theme::{apply_listview_explorer_theme, scale_dpi};
 use super::super::{
     ChildControlSpec, ControlClass, IDC_MAIN_CHAT_LIST, IDC_MAIN_FILE_BTN, IDC_MAIN_INPUT_EDIT,
-    IDC_MAIN_NOTICE, IDC_MAIN_PEER_LABEL, IDC_MAIN_PEER_LIST, IDC_MAIN_REPLY_CLEAR_BTN,
-    IDC_MAIN_REPLY_LABEL, IDC_MAIN_SEND_BTN, IDC_MAIN_STATUSBAR, IDC_MAIN_THREAD_HEADER,
-    WM_APP_OPEN_DETAIL, create_child_control, to_wide,
+    IDC_MAIN_INPUT_HINT, IDC_MAIN_NOTICE, IDC_MAIN_NOTICE_CLOSE_BTN, IDC_MAIN_PEER_LABEL,
+    IDC_MAIN_PEER_LIST, IDC_MAIN_REPLY_CLEAR_BTN, IDC_MAIN_REPLY_LABEL, IDC_MAIN_SEND_BTN,
+    IDC_MAIN_STATUSBAR, IDC_MAIN_THREAD_HEADER, WM_APP_OPEN_DETAIL, create_child_control, to_wide,
 };
 
 const SUBCLASS_ID_CHAT_LIST: usize = 201;
@@ -92,9 +92,11 @@ pub(crate) struct MainControlHandles {
     pub peer_list: HWND,
     pub thread_header: HWND,
     pub notice: HWND,
+    pub notice_close_btn: HWND,
     pub chat_list: HWND,
     pub reply_label: HWND,
     pub reply_clear_btn: HWND,
+    pub input_hint: HWND,
     pub input_edit: HWND,
     pub send_btn: HWND,
     pub file_btn: HWND,
@@ -259,15 +261,17 @@ pub(crate) fn create_main_controls(
     ui_font: HFONT,
     bold_font: HFONT,
     high_contrast: bool,
+    dark_mode: bool,
 ) -> MainControlHandles {
     let static_style = WS_CHILD | SS_LEFT | SS_NOPREFIX;
+    let label_style = WS_CHILD | SS_LEFT;
 
     let peer_label = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
         ControlClass::Str("STATIC"),
         "接続先(&P):",
-        static_style,
+        label_style,
         IDC_MAIN_PEER_LABEL,
         ui_font,
     ));
@@ -278,7 +282,6 @@ pub(crate) fn create_main_controls(
             ControlClass::Str("LISTBOX"),
             "",
             WS_CHILD
-                | WS_BORDER
                 | WS_VSCROLL
                 | WS_TABSTOP
                 | (LBS_NOTIFY as u32)
@@ -309,18 +312,21 @@ pub(crate) fn create_main_controls(
         )
         .with_ex_style(WS_EX_CLIENTEDGE),
     );
+    let notice_close_btn = create_child_control(&ChildControlSpec::new(
+        hwnd_parent,
+        hinst,
+        ControlClass::Str("BUTTON"),
+        "×",
+        WS_CHILD | WS_TABSTOP | (BS_PUSHBUTTON as u32),
+        IDC_MAIN_NOTICE_CLOSE_BTN,
+        ui_font,
+    ));
     let chat_list = unsafe {
         let hwnd = CreateWindowExW(
             WS_EX_CLIENTEDGE,
             WC_LISTVIEWW,
             null(),
-            WS_CHILD
-                | WS_BORDER
-                | WS_TABSTOP
-                | LVS_REPORT
-                | LVS_OWNERDATA
-                | LVS_SINGLESEL
-                | LVS_SHOWSELALWAYS,
+            WS_CHILD | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
             0,
             0,
             100,
@@ -337,10 +343,10 @@ pub(crate) fn create_main_controls(
             (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as usize,
             (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
         );
-        apply_listview_explorer_theme(hwnd, high_contrast);
+        apply_listview_explorer_theme(hwnd, high_contrast, dark_mode);
         insert_column(hwnd, 0, "送信者", 110);
         insert_column(hwnd, 1, "メッセージ（Enterで全文）", 340);
-        insert_column(hwnd, 2, "時刻", 76);
+        insert_column(hwnd, 2, "時刻", 96);
         insert_column(hwnd, 3, "状態", 110);
         let _ = SetWindowSubclass(
             hwnd,
@@ -368,6 +374,15 @@ pub(crate) fn create_main_controls(
         IDC_MAIN_REPLY_CLEAR_BTN,
         ui_font,
     ));
+    let input_hint = create_child_control(&ChildControlSpec::new(
+        hwnd_parent,
+        hinst,
+        ControlClass::Str("STATIC"),
+        "Shift+Enter で送信 / Enter で改行 / Ctrl+Shift+M でメンション",
+        static_style,
+        IDC_MAIN_INPUT_HINT,
+        ui_font,
+    ));
     let input_edit = create_child_control(
         &ChildControlSpec::new(
             hwnd_parent,
@@ -375,7 +390,6 @@ pub(crate) fn create_main_controls(
             ControlClass::Str("EDIT"),
             "",
             WS_CHILD
-                | WS_BORDER
                 | WS_VSCROLL
                 | WS_TABSTOP
                 | (ES_MULTILINE as u32)
@@ -395,10 +409,6 @@ pub(crate) fn create_main_controls(
             hwnd_parent as usize,
         );
     }
-    set_cue_banner(
-        input_edit,
-        "メッセージを入力 (Shift+Enter で送信 / Enter で改行)",
-    );
 
     let send_btn = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
@@ -433,9 +443,11 @@ pub(crate) fn create_main_controls(
         peer_list,
         thread_header,
         notice,
+        notice_close_btn,
         chat_list,
         reply_label,
         reply_clear_btn,
+        input_hint,
         input_edit,
         send_btn,
         file_btn,
@@ -466,20 +478,45 @@ pub(crate) fn remove_main_subclasses(handles: &UiHandles) {
 pub(crate) fn compute_chat_list_column_widths(effective_w: i32, dpi: u32) -> [i32; 4] {
     let s = |v| scale_dpi(v, dpi);
     let col0 = s(108);
-    let col2 = s(76);
+    let col2 = s(96);
     let col3 = s(112);
     let min_col1 = s(140);
     let col1 = (effective_w - col0 - col2 - col3).max(min_col1);
     [col0, col1, col2, col3]
 }
 
-pub(crate) fn layout_main_controls(handles: &UiHandles, client_w: i32, client_h: i32, dpi: u32) {
+pub(crate) fn compute_peer_pane_bounds(
+    client_w: i32,
+    client_h: i32,
+    dpi: u32,
+    peer_pane_width_96: i32,
+) -> (i32, i32, i32, i32) {
+    let s = |v| scale_dpi(v, dpi);
+    let pad = s(10);
+    let sb_h = s(26);
+    let max_left = (client_w / 2).max(s(160));
+    let left_w = scale_dpi(peer_pane_width_96.clamp(160, 600), dpi).clamp(s(160), max_left);
+    let splitter_x = pad + left_w;
+    let splitter_w = s(10);
+    let top_y = pad;
+    let bottom_y = (client_h - sb_h - pad).max(top_y + s(100));
+    (splitter_x, splitter_x + splitter_w, top_y, bottom_y)
+}
+
+pub(crate) fn layout_main_controls(
+    handles: &UiHandles,
+    client_w: i32,
+    client_h: i32,
+    dpi: u32,
+    peer_pane_width_96: i32,
+) {
     let s = |v| scale_dpi(v, dpi);
     let pad = s(10);
     let sb_h = s(26);
     let content_h = (client_h - sb_h - pad * 2).max(s(200));
 
-    let left_w = s(240).min((client_w / 3).max(s(170)));
+    let max_left = (client_w / 2).max(s(160));
+    let left_w = scale_dpi(peer_pane_width_96.clamp(160, 600), dpi).clamp(s(160), max_left);
     let right_x = pad + left_w + pad;
     let right_w = (client_w - right_x - pad).max(s(220));
 
@@ -519,17 +556,33 @@ pub(crate) fn layout_main_controls(handles: &UiHandles, client_w: i32, client_h:
         MoveWindow(handles.main_thread_header, right_x, y, right_w, hdr_h, 1);
         y += hdr_h + s(4);
 
-        let notice_h = s(26);
-        MoveWindow(handles.main_notice, right_x, y, right_w, notice_h, 1);
-        y += notice_h + s(6);
+        let show_notice =
+            (GetWindowLongPtrW(handles.main_notice, GWL_STYLE) as u32 & WS_VISIBLE) != 0;
+        if show_notice {
+            let notice_h = s(26);
+            let close_w = s(26);
+            let notice_w = (right_w - close_w - s(4)).max(s(80));
+            MoveWindow(handles.main_notice, right_x, y, notice_w, notice_h, 1);
+            MoveWindow(
+                handles.main_notice_close_btn,
+                right_x + notice_w + s(4),
+                y,
+                close_w,
+                notice_h,
+                1,
+            );
+            y += notice_h + s(6);
+        }
 
         let input_h = s(76);
+        let hint_h = s(18);
         let btn_w = s(96);
         let show_reply =
             (GetWindowLongPtrW(handles.main_reply_clear_btn, GWL_STYLE) as u32 & WS_VISIBLE) != 0;
         let reply_h = s(24);
         let reply_total = if show_reply { reply_h + s(4) } else { 0 };
-        let list_h = (client_h - sb_h - pad - y - reply_total - input_h - s(6)).max(s(100));
+        let list_h =
+            (client_h - sb_h - pad - y - reply_total - hint_h - s(2) - input_h - s(6)).max(s(100));
 
         MoveWindow(handles.main_chat_list, right_x, y, right_w, list_h, 1);
         y += list_h + s(6);
@@ -555,6 +608,9 @@ pub(crate) fn layout_main_controls(handles: &UiHandles, client_w: i32, client_h:
             );
             y += reply_h + s(4);
         }
+
+        MoveWindow(handles.main_input_hint, right_x, y, right_w, hint_h, 1);
+        y += hint_h + s(2);
 
         let edit_w = (right_w - btn_w - s(8)).max(s(120));
         let send_h = s(44);
@@ -606,6 +662,8 @@ pub(crate) fn show_main_controls(handles: &UiHandles, visible: bool) {
             ShowWindow(hwnd, cmd);
         }
         if !visible {
+            ShowWindow(handles.main_notice, SW_HIDE);
+            ShowWindow(handles.main_notice_close_btn, SW_HIDE);
             ShowWindow(handles.main_reply_label, SW_HIDE);
             ShowWindow(handles.main_reply_clear_btn, SW_HIDE);
         }
@@ -629,7 +687,13 @@ pub(crate) fn sync_reply_bar(hwnd_parent: HWND, handles: &UiHandles, state: &UiS
         if !hwnd_parent.is_null() {
             let mut rc: RECT = std::mem::zeroed();
             if GetClientRect(hwnd_parent, &raw mut rc) != 0 {
-                layout_main_controls(handles, rc.right, rc.bottom, state.dpi);
+                layout_main_controls(
+                    handles,
+                    rc.right,
+                    rc.bottom,
+                    state.dpi,
+                    state.peer_pane_width_96,
+                );
             }
         }
     }
@@ -654,6 +718,7 @@ pub(crate) struct ClearMainControlsArgs {
     pub peer_list: HWND,
     pub thread_header: HWND,
     pub notice: HWND,
+    pub notice_close_btn: HWND,
     pub chat_list: HWND,
     pub reply_label: HWND,
     pub reply_clear_btn: HWND,
@@ -675,6 +740,7 @@ pub(crate) fn extract_clear_main_args(
         peer_list: handles.main_peer_list,
         thread_header: handles.main_thread_header,
         notice: handles.main_notice,
+        notice_close_btn: handles.main_notice_close_btn,
         chat_list: handles.main_chat_list,
         reply_label: handles.main_reply_label,
         reply_clear_btn: handles.main_reply_clear_btn,
@@ -693,6 +759,8 @@ pub(crate) fn apply_clear_main_controls(args: ClearMainControlsArgs) {
         SendMessageW(args.peer_list, LB_RESETCONTENT, 0, 0);
         SetWindowTextW(args.thread_header, default_header.as_ptr());
         SetWindowTextW(args.notice, empty.as_ptr());
+        ShowWindow(args.notice, SW_HIDE);
+        ShowWindow(args.notice_close_btn, SW_HIDE);
         SetWindowTextW(args.reply_label, empty.as_ptr());
         ShowWindow(args.reply_label, SW_HIDE);
         ShowWindow(args.reply_clear_btn, SW_HIDE);
@@ -766,16 +834,16 @@ mod tests {
     #[test]
     fn compute_chat_list_column_widths_expands_message_col_and_respects_min() {
         let std_cols = compute_chat_list_column_widths(700, 96);
-        assert_eq!(std_cols, [108, 404, 76, 112]);
+        assert_eq!(std_cols, [108, 384, 96, 112]);
         assert_eq!(std_cols.iter().sum::<i32>(), 700);
 
         // 極小幅でもメッセージ列は最小幅 140px 以上を維持
         let narrow = compute_chat_list_column_widths(300, 96);
-        assert_eq!(narrow, [108, 140, 76, 112]);
+        assert_eq!(narrow, [108, 140, 96, 112]);
 
         // 150% DPI (144) スケーリング確認
         let hidpi = compute_chat_list_column_widths(1050, 144);
-        assert_eq!(hidpi, [162, 606, 114, 168]);
+        assert_eq!(hidpi, [162, 576, 144, 168]);
         assert_eq!(hidpi.iter().sum::<i32>(), 1050);
     }
 }

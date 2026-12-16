@@ -23,35 +23,42 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::error::TrySendError;
-use windows_sys::Win32::Foundation::{GetLastError, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, GetSysColorBrush, HFONT, InvalidateRect, SetBkColor, SetTextColor,
+    COLOR_BTNFACE, FillRect, GetMonitorInfoW, GetSysColor, GetSysColorBrush, HDC, HFONT,
+    InvalidateRect, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect, ScreenToClient,
+    SetBkColor, SetTextColor,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, GetLastInputInfo, LASTINPUTINFO, SetFocus, VK_CONTROL, VK_MENU,
-    VK_SHIFT, VK_TAB,
+    GetFocus, GetKeyState, GetLastInputInfo, LASTINPUTINFO, ReleaseCapture, SetCapture, SetFocus,
+    VK_CONTROL, VK_MENU, VK_SHIFT, VK_TAB,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, GetClientRect, GetMessageW,
-    GetNextDlgTabItem, IDC_ARROW, IsDialogMessageW, KillTimer, LBN_SELCHANGE, LoadCursorW,
-    MB_ICONERROR, MB_OK, MINMAXINFO, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetMenu,
-    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DPICHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NOTIFY, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE,
-    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, GetClientRect, GetCursorPos,
+    GetMessageW, GetNextDlgTabItem, GetWindowPlacement, HTCLIENT, IDC_ARROW, IDC_SIZEWE,
+    IsDialogMessageW, KillTimer, LBN_SELCHANGE, LoadCursorW, MB_ICONERROR, MB_OK, MINMAXINFO, MSG,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOW, SW_SHOWMAXIMIZED,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetMenu, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLORBTN,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NOTIFY, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WM_TIMER,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW,
 };
 use zeroize::{Zeroize, Zeroizing};
 
 use zerohop::app::coordinator::{CoordinatorOptions, spawn_coordinator};
 use zerohop::app::state::{AppStateKind, UiCommand};
 use zerohop::domain::model::{ThreadKey, UserStatus};
-use zerohop::storage::config::LocalConfig;
+use zerohop::storage::config::{LocalConfig, save_config};
 use zerohop::storage::paths::AppPaths;
 
 use a11y::focus_control;
@@ -73,11 +80,12 @@ use login_view::{
 };
 use main_view::{
     apply_clear_main_controls, apply_virtual_listview_sync, clear_pending_reply_and_relayout,
-    clear_unread_for_thread, create_main_controls, export_current_chat_log,
-    extract_clear_main_args, handle_lv_getdispinfo, handle_peer_list_selchange, jump_to_search_hit,
-    layout_main_controls, open_selected_message_detail, prepare_virtual_listview_sync,
-    refresh_peer_list, remove_main_subclasses, retry_selected_message, send_current_input,
-    set_notice_text, show_chat_list_context_menu, show_main_controls, show_mention_picker_menu,
+    clear_unread_for_thread, compute_peer_pane_bounds, create_main_controls,
+    export_current_chat_log, extract_clear_main_args, handle_lv_customdraw, handle_lv_getdispinfo,
+    handle_peer_list_selchange, jump_to_search_hit, layout_main_controls,
+    open_selected_message_detail, prepare_virtual_listview_sync, refresh_peer_list,
+    remove_main_subclasses, retry_selected_message, send_current_input, set_notice_text,
+    show_chat_list_context_menu, show_main_controls, show_mention_picker_menu,
     show_peer_list_context_menu, update_status_bar,
 };
 use menu_bar::{
@@ -90,8 +98,9 @@ use state_helpers::{
     with_state_mut, with_ui, with_ui_and_state, with_ui_and_state_mut,
 };
 use theme::{
-    CLR_NOTICE_TEXT, ThemeResources, apply_listview_explorer_theme, apply_window_dwm_attributes,
-    center_rect_on_cursor_monitor, is_high_contrast, scale_dpi,
+    ThemeResources, apply_check_or_group_dark_theme, apply_control_dark_theme,
+    apply_listview_explorer_theme, apply_window_dwm_attributes, center_rect_on_cursor_monitor,
+    is_dark_mode, is_high_contrast, scale_dpi,
 };
 use transfer_ui::{
     cancel_active_file_transfer, handle_file_button_clicked, process_pending_file_offers,
@@ -190,6 +199,7 @@ pub(crate) const IDC_LOGIN_SUBMIT: usize = 2009;
 pub(crate) const IDC_LOGIN_CANCEL: usize = 2010;
 pub(crate) const IDC_LOGIN_OPTIONS: usize = 2011;
 pub(crate) const IDC_LOGIN_STATUS: usize = 2012;
+pub(crate) const IDC_LOGIN_CARD: usize = 2013;
 
 // メイン画面コントロール ID
 pub(crate) const IDC_MAIN_PEER_LABEL: usize = 3001;
@@ -203,6 +213,8 @@ pub(crate) const IDC_MAIN_STATUSBAR: usize = 3009;
 pub(crate) const IDC_MAIN_FILE_BTN: usize = 3010;
 pub(crate) const IDC_MAIN_REPLY_LABEL: usize = 3011;
 pub(crate) const IDC_MAIN_REPLY_CLEAR_BTN: usize = 3012;
+pub(crate) const IDC_MAIN_NOTICE_CLOSE_BTN: usize = 3013;
+pub(crate) const IDC_MAIN_INPUT_HINT: usize = 3014;
 
 // ロック画面コントロール ID (Phase 2)
 pub(crate) const IDC_LOCK_TITLE: usize = 4001;
@@ -212,6 +224,7 @@ pub(crate) const IDC_LOCK_PASS_EDIT: usize = 4004;
 pub(crate) const IDC_LOCK_UNLOCK_BTN: usize = 4005;
 pub(crate) const IDC_LOCK_LOGOUT_BTN: usize = 4006;
 pub(crate) const IDC_LOCK_STATUS: usize = 4007;
+pub(crate) const IDC_LOCK_CARD: usize = 4008;
 
 pub(crate) fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -539,6 +552,23 @@ fn handle_search_modal(hwnd: HWND) {
     );
 }
 
+pub(crate) fn relayout_all_views(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    let mut rc: RECT = unsafe { zeroed() };
+    if unsafe { GetClientRect(hwnd, &raw mut rc) } == 0 {
+        return;
+    }
+    let cw = rc.right - rc.left;
+    let ch = rc.bottom - rc.top;
+    with_ui_and_state(|handles, state| {
+        layout_login_controls(handles, cw, ch, state.dpi);
+        layout_main_controls(handles, cw, ch, state.dpi, state.peer_pane_width_96);
+        layout_lock_controls(handles, cw, ch, state.dpi);
+    });
+}
+
 fn handle_logout_request(hwnd: HWND) {
     let snapshot = with_state_mut(|s| {
         if s.modal_open || !matches!(s.app_state, AppStateKind::LoggedIn | AppStateKind::Locked) {
@@ -569,7 +599,7 @@ fn handle_logout_request(hwnd: HWND) {
             Ok(()) => {
                 state.logout_initiated_while_locked = was_locked;
                 state.app_state = AppStateKind::LoggingOut;
-                Some((extract_clear_main_args(handles, state), None))
+                Some((extract_clear_main_args(handles, state), None, false))
             }
             Err(TrySendError::Full(_)) => {
                 set_notice_text(
@@ -584,10 +614,6 @@ fn handle_logout_request(hwnd: HWND) {
                 state.app_state = AppStateKind::LoggedOut;
                 remove_tray_icon(hwnd, &mut state.tray_icon_added);
                 state.clear_session_fields();
-                unsafe {
-                    SetMenu(hwnd, null_mut());
-                    windows_sys::Win32::UI::WindowsAndMessaging::DrawMenuBar(hwnd);
-                }
                 menu_bar::sync_menu_enabled_state(handles.hmenu_main, AppStateKind::LoggedOut);
                 show_lock_controls(handles, false);
                 show_main_controls(handles, false);
@@ -596,13 +622,20 @@ fn handle_logout_request(hwnd: HWND) {
                 reset_login_form(handles, false);
                 set_login_status_message(handles, "バックエンド終了に伴い強制ログアウトしました。");
                 state.last_focus = handles.login_name_edit;
-                Some((clear_args, Some(handles.login_name_edit)))
+                Some((clear_args, Some(handles.login_name_edit), true))
             }
         }
     })
     .flatten();
 
-    if let Some((clear_args, focus_target)) = post {
+    if let Some((clear_args, focus_target, detach_menu)) = post {
+        if detach_menu {
+            unsafe {
+                SetMenu(hwnd, null_mut());
+                windows_sys::Win32::UI::WindowsAndMessaging::DrawMenuBar(hwnd);
+            }
+            relayout_all_views(hwnd);
+        }
         apply_clear_main_controls(clear_args);
         if let Some(target) = focus_target {
             focus_control(target);
@@ -724,9 +757,35 @@ fn apply_dpi_change(hwnd: HWND, new_dpi: u32, suggested: &RECT) {
         let cw = rc.right - rc.left;
         let ch = rc.bottom - rc.top;
         layout_login_controls(handles, cw, ch, new_dpi);
-        layout_main_controls(handles, cw, ch, new_dpi);
+        layout_main_controls(handles, cw, ch, new_dpi, state.peer_pane_width_96);
         layout_lock_controls(handles, cw, ch, new_dpi);
     });
+}
+
+fn apply_theme_to_main_controls(handles: &UiHandles, high_contrast: bool, dark_mode: bool) {
+    apply_listview_explorer_theme(handles.main_chat_list, high_contrast, dark_mode);
+    for ctrl in [
+        handles.main_peer_list,
+        handles.main_input_edit,
+        handles.login_submit,
+        handles.login_cancel,
+        handles.login_options,
+        handles.main_send_btn,
+        handles.main_file_btn,
+        handles.main_reply_clear_btn,
+        handles.main_notice_close_btn,
+        handles.lock_unlock_btn,
+        handles.lock_logout_btn,
+    ] {
+        apply_control_dark_theme(ctrl, high_contrast, dark_mode);
+    }
+    for ctrl in [
+        handles.login_show_pass,
+        handles.login_card,
+        handles.lock_card,
+    ] {
+        apply_check_or_group_dark_theme(ctrl, high_contrast, dark_mode);
+    }
 }
 
 unsafe fn handle_wm_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
@@ -744,18 +803,25 @@ unsafe fn handle_wm_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     let hinst = unsafe { GetModuleHandleW(null()) };
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let high_contrast = is_high_contrast();
+    let dark_mode = is_dark_mode(high_contrast);
 
-    let theme = ThemeResources::new(dpi);
+    let theme = ThemeResources::new(dpi, dark_mode);
     theme.apply_icons_to_window(hwnd);
-    apply_window_dwm_attributes(hwnd);
+    apply_window_dwm_attributes(hwnd, dark_mode);
 
     let menu = create_main_menu_bar();
     sync_menu_enabled_state(menu.bar, AppStateKind::LoggedOut);
     sync_option_menu_checks(menu.bar, &init_box.config);
 
     let login_ctrls = create_login_controls(hwnd, hinst, theme.ui_font, theme.bold_font);
-    let main_ctrls =
-        create_main_controls(hwnd, hinst, theme.ui_font, theme.bold_font, high_contrast);
+    let main_ctrls = create_main_controls(
+        hwnd,
+        hinst,
+        theme.ui_font,
+        theme.bold_font,
+        high_contrast,
+        dark_mode,
+    );
     let lock_ctrls = create_lock_controls(hwnd, hinst, theme.ui_font, theme.bold_font);
 
     let (event_tx, event_rx) = std::sync::mpsc::channel();
@@ -779,6 +845,7 @@ unsafe fn handle_wm_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         hmenu_main: menu.bar,
         hmenu_status: menu.status_sub,
         theme,
+        login_card: login_ctrls.card,
         login_title: login_ctrls.title,
         login_subtitle: login_ctrls.subtitle,
         login_name_label: login_ctrls.name_label,
@@ -795,13 +862,16 @@ unsafe fn handle_wm_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         main_peer_list: main_ctrls.peer_list,
         main_thread_header: main_ctrls.thread_header,
         main_notice: main_ctrls.notice,
+        main_notice_close_btn: main_ctrls.notice_close_btn,
         main_chat_list: main_ctrls.chat_list,
         main_reply_label: main_ctrls.reply_label,
         main_reply_clear_btn: main_ctrls.reply_clear_btn,
+        main_input_hint: main_ctrls.input_hint,
         main_input_edit: main_ctrls.input_edit,
         main_send_btn: main_ctrls.send_btn,
         main_file_btn: main_ctrls.file_btn,
         main_statusbar: main_ctrls.statusbar,
+        lock_card: lock_ctrls.card,
         lock_title: lock_ctrls.title,
         lock_guide: lock_ctrls.guide,
         lock_pass_label: lock_ctrls.pass_label,
@@ -810,6 +880,11 @@ unsafe fn handle_wm_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         lock_logout_btn: lock_ctrls.logout_btn,
         lock_status: lock_ctrls.status,
     };
+    let initial_peer_pane_w = init_box
+        .config
+        .peer_pane_width
+        .unwrap_or(240)
+        .clamp(160, 600);
     let state = UiState {
         app_state: AppStateKind::LoggedOut,
         paths: init_box.paths,
@@ -831,6 +906,7 @@ unsafe fn handle_wm_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         notice_text: String::new(),
         dpi,
         high_contrast,
+        dark_mode,
         modal_open: false,
         last_focus: handles.login_name_edit,
         window_alive: init_box.window_alive,
@@ -853,15 +929,24 @@ unsafe fn handle_wm_create(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         last_peer_list_sel: None,
         uia_alert_limiter: uia_notify::UiaAlertLimiter::new(),
         pending_reply: None,
+        peer_pane_width_96: initial_peer_pane_w,
+        splitter_dragging: false,
     };
     if let Ok(mut slot) = init_box.join_slot.lock() {
         *slot = Some(app_handle.join_handle);
     }
 
+    apply_theme_to_main_controls(&handles, high_contrast, dark_mode);
     let mut rc: RECT = unsafe { zeroed() };
     unsafe { GetClientRect(hwnd, &raw mut rc) };
     layout_login_controls(&handles, rc.right - rc.left, rc.bottom - rc.top, dpi);
-    layout_main_controls(&handles, rc.right - rc.left, rc.bottom - rc.top, dpi);
+    layout_main_controls(
+        &handles,
+        rc.right - rc.left,
+        rc.bottom - rc.top,
+        dpi,
+        initial_peer_pane_w,
+    );
     layout_lock_controls(&handles, rc.right - rc.left, rc.bottom - rc.top, dpi);
     show_main_controls(&handles, false);
     show_lock_controls(&handles, false);
@@ -1069,6 +1154,11 @@ fn handle_wm_command(hwnd: HWND, wparam: WPARAM) -> Option<LRESULT> {
         IDC_MAIN_SEND_BTN if code == BN_CLICKED => send_current_input(),
         IDC_MAIN_FILE_BTN if code == BN_CLICKED => handle_file_button_clicked(hwnd),
         IDC_MAIN_REPLY_CLEAR_BTN if code == BN_CLICKED => clear_pending_reply_and_relayout(hwnd),
+        IDC_MAIN_NOTICE_CLOSE_BTN if code == BN_CLICKED => {
+            with_ui_and_state_mut(|handles, state| {
+                set_notice_text(handles, state, "");
+            });
+        }
         IDC_LOCK_PASS_EDIT if code == EN_CHANGE => {
             with_ui_and_state(|handles, state| {
                 if state.app_state == AppStateKind::Locked {
@@ -1246,6 +1336,10 @@ unsafe fn handle_wm_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
             }
             return Some(0);
         }
+        if hdr.code == windows_sys::Win32::UI::Controls::NM_CUSTOMDRAW {
+            let res = with_state(|state| handle_lv_customdraw(lparam, state)).unwrap_or(0);
+            return Some(res);
+        }
         if hdr.code == windows_sys::Win32::UI::Controls::LVN_ITEMACTIVATE {
             let act =
                 unsafe { &*(lparam as *const windows_sys::Win32::UI::Controls::NMITEMACTIVATE) };
@@ -1289,7 +1383,24 @@ unsafe fn handle_wm_destroy(hwnd: HWND) -> LRESULT {
         KillTimer(hwnd, TIMER_DELIVERY_DEBOUNCE);
         KillTimer(hwnd, TIMER_LV_CONTENDED_RETRY);
     }
+    let mut wp: WINDOWPLACEMENT = unsafe { zeroed() };
+    wp.length = size_of::<WINDOWPLACEMENT>() as u32;
+    let has_wp = unsafe { GetWindowPlacement(hwnd, &raw mut wp) } != 0;
     with_ui_and_state_mut(|handles, state| {
+        if !state.multi_instance && has_wp {
+            let rc = wp.rcNormalPosition;
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            if w >= 720 && h >= 500 {
+                state.config.window_x = Some(rc.left);
+                state.config.window_y = Some(rc.top);
+                state.config.window_width = Some(w);
+                state.config.window_height = Some(h);
+                state.config.window_maximized = wp.showCmd == SW_SHOWMAXIMIZED as u32;
+                state.config.peer_pane_width = Some(state.peer_pane_width_96);
+                let _ = save_config(&state.paths, &state.config);
+            }
+        }
         state.window_alive.store(false, Ordering::SeqCst);
         remove_tray_icon(hwnd, &mut state.tray_icon_added);
         remove_main_subclasses(handles);
@@ -1306,6 +1417,26 @@ unsafe fn handle_wm_destroy(hwnd: HWND) -> LRESULT {
     0
 }
 
+fn is_point_on_splitter(hwnd: HWND, pt: POINT) -> bool {
+    let mut rc: RECT = unsafe { zeroed() };
+    if unsafe { GetClientRect(hwnd, &raw mut rc) } == 0 {
+        return false;
+    }
+    with_state(|state| {
+        if state.app_state != AppStateKind::LoggedIn {
+            return false;
+        }
+        let (x0, x1, y0, y1) = compute_peer_pane_bounds(
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            state.dpi,
+            state.peer_pane_width_96,
+        );
+        pt.x >= x0 && pt.x <= x1 && pt.y >= y0 && pt.y <= y1
+    })
+    .unwrap_or(false)
+}
+
 unsafe extern "system" fn main_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1320,10 +1451,81 @@ unsafe extern "system" fn main_wnd_proc(
                 let ch = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 with_ui_and_state(|handles, state| {
                     layout_login_controls(handles, cw, ch, state.dpi);
-                    layout_main_controls(handles, cw, ch, state.dpi);
+                    layout_main_controls(handles, cw, ch, state.dpi, state.peer_pane_width_96);
                     layout_lock_controls(handles, cw, ch, state.dpi);
                 });
                 0
+            }
+            WM_SETCURSOR => {
+                if (lparam & 0xFFFF) as u32 == HTCLIENT {
+                    let dragging = with_state(|s| s.splitter_dragging).unwrap_or(false);
+                    let mut pt: POINT = zeroed();
+                    let on_split = dragging
+                        || (GetCursorPos(&raw mut pt) != 0
+                            && ScreenToClient(hwnd, &raw mut pt) != 0
+                            && is_point_on_splitter(hwnd, pt));
+                    if on_split {
+                        SetCursor(LoadCursorW(null_mut(), IDC_SIZEWE));
+                        return 1;
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_LBUTTONDOWN => {
+                let pt = POINT {
+                    x: (lparam & 0xFFFF) as i16 as i32,
+                    y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+                };
+                if is_point_on_splitter(hwnd, pt) {
+                    with_state_mut(|s| {
+                        s.splitter_dragging = true;
+                    });
+                    SetCapture(hwnd);
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_MOUSEMOVE => {
+                let dragging = with_state(|s| s.splitter_dragging).unwrap_or(false);
+                if dragging {
+                    let x = (lparam & 0xFFFF) as i16 as i32;
+                    let mut rc: RECT = zeroed();
+                    if GetClientRect(hwnd, &raw mut rc) != 0 {
+                        let cw = rc.right - rc.left;
+                        let ch = rc.bottom - rc.top;
+                        with_ui_and_state_mut(|handles, state| {
+                            let dpi = state.dpi.max(96) as i32;
+                            let pad = scale_dpi(10, state.dpi);
+                            let raw_px = (x - pad).clamp(
+                                scale_dpi(160, state.dpi),
+                                (cw / 2).max(scale_dpi(160, state.dpi)),
+                            );
+                            let w96 = ((raw_px * 96 + dpi / 2) / dpi).clamp(160, 600);
+                            if w96 != state.peer_pane_width_96 {
+                                state.peer_pane_width_96 = w96;
+                                layout_main_controls(handles, cw, ch, state.dpi, w96);
+                            }
+                        });
+                    }
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                let was_dragging = with_state_mut(|s| {
+                    let prev = s.splitter_dragging;
+                    s.splitter_dragging = false;
+                    if prev {
+                        s.config.peer_pane_width = Some(s.peer_pane_width_96);
+                    }
+                    prev
+                })
+                .unwrap_or(false);
+                if was_dragging && msg == WM_LBUTTONUP {
+                    let _ = ReleaseCapture();
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_TIMER => handle_wm_timer(hwnd, wparam),
             WM_GETMINMAXINFO => {
@@ -1347,24 +1549,75 @@ unsafe extern "system" fn main_wnd_proc(
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
                 let hc = is_high_contrast();
+                let dm = is_dark_mode(hc);
                 with_ui_and_state_mut(|handles, state| {
                     state.high_contrast = hc;
-                    apply_listview_explorer_theme(handles.main_chat_list, hc);
+                    state.dark_mode = dm;
+                    handles.theme.update_dark_mode(dm);
+                    apply_window_dwm_attributes(hwnd, dm);
+                    apply_theme_to_main_controls(handles, hc, dm);
                     let _ = InvalidateRect(hwnd, null(), 1);
                 });
                 0
             }
-            WM_CTLCOLORSTATIC => {
+            WM_ERASEBKGND => {
+                let handled = with_ui_and_state(|handles, state| {
+                    if state.dark_mode && !state.high_contrast && !handles.theme.bg_brush.is_null()
+                    {
+                        let hdc = wparam as HDC;
+                        let mut rc: RECT = zeroed();
+                        if GetClientRect(hwnd, &raw mut rc) != 0 {
+                            FillRect(hdc, &raw const rc, handles.theme.bg_brush);
+                            return true;
+                        }
+                    }
+                    false
+                })
+                .unwrap_or(false);
+                if handled {
+                    1
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
                 let target = lparam as HWND;
                 let custom = with_ui_and_state(|handles, state| {
-                    if target == handles.main_notice
-                        && !state.high_contrast
-                        && !state.notice_text.is_empty()
-                    {
-                        let hdc = wparam as windows_sys::Win32::Graphics::Gdi::HDC;
-                        SetTextColor(hdc, CLR_NOTICE_TEXT);
-                        SetBkColor(hdc, theme::CLR_NOTICE_BG);
-                        Some(handles.theme.notice_bg_brush as LRESULT)
+                    if state.high_contrast {
+                        return None;
+                    }
+                    let hdc = wparam as HDC;
+                    if target == handles.main_notice && !state.notice_text.is_empty() {
+                        SetTextColor(hdc, handles.theme.palette.notice_text_color);
+                        SetBkColor(hdc, handles.theme.palette.notice_bg_color);
+                        return Some(handles.theme.notice_bg_brush as LRESULT);
+                    }
+                    if target == handles.main_input_hint {
+                        SetTextColor(hdc, handles.theme.palette.muted_text_color);
+                        if state.dark_mode {
+                            SetBkColor(hdc, handles.theme.palette.bg_color);
+                            return Some(handles.theme.bg_brush as LRESULT);
+                        }
+                        SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
+                        return Some(GetSysColorBrush(COLOR_BTNFACE) as LRESULT);
+                    }
+                    if state.dark_mode {
+                        SetTextColor(hdc, handles.theme.palette.text_color);
+                        SetBkColor(hdc, handles.theme.palette.bg_color);
+                        return Some(handles.theme.bg_brush as LRESULT);
+                    }
+                    None
+                })
+                .flatten();
+                custom.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                let custom = with_ui_and_state(|handles, state| {
+                    if state.dark_mode && !state.high_contrast {
+                        let hdc = wparam as HDC;
+                        SetTextColor(hdc, handles.theme.palette.text_color);
+                        SetBkColor(hdc, handles.theme.palette.surface_color);
+                        Some(handles.theme.surface_brush as LRESULT)
                     } else {
                         None
                     }
@@ -1458,6 +1711,13 @@ pub(crate) fn run_app(
         }
     }
 
+    let initial_maximized = !multi_instance && initial_config.window_maximized;
+    let saved_win_rect = (
+        initial_config.window_x,
+        initial_config.window_y,
+        initial_config.window_width,
+        initial_config.window_height,
+    );
     let window_alive = Arc::new(AtomicBool::new(true));
     let join_slot = Arc::new(std::sync::Mutex::new(None));
     let mut pending = Some(PendingWindowInit {
@@ -1470,9 +1730,39 @@ pub(crate) fn run_app(
     });
 
     let sys_dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() }.max(96);
-    let init_w = scale_dpi(960, sys_dpi);
-    let init_h = scale_dpi(660, sys_dpi);
-    let (pos_x, pos_y) = center_rect_on_cursor_monitor(init_w, init_h);
+    let default_w = scale_dpi(960, sys_dpi);
+    let default_h = scale_dpi(660, sys_dpi);
+    let (pos_x, pos_y, init_w, init_h) =
+        if !multi_instance && let (Some(sx), Some(sy), Some(sw), Some(sh)) = saved_win_rect {
+            let rc = RECT {
+                left: sx,
+                top: sy,
+                right: sx.saturating_add(sw),
+                bottom: sy.saturating_add(sh),
+            };
+            let hmon = unsafe { MonitorFromRect(&raw const rc, MONITOR_DEFAULTTONULL) };
+            if !hmon.is_null() {
+                let mut mi: MONITORINFO = unsafe { zeroed() };
+                mi.cbSize = size_of::<MONITORINFO>() as u32;
+                if unsafe { GetMonitorInfoW(hmon, &raw mut mi) } != 0 {
+                    let wa = mi.rcWork;
+                    let w = sw.clamp(scale_dpi(720, sys_dpi), (wa.right - wa.left).max(720));
+                    let h = sh.clamp(scale_dpi(500, sys_dpi), (wa.bottom - wa.top).max(500));
+                    let x = sx.clamp(wa.left, (wa.right - w).max(wa.left));
+                    let y = sy.clamp(wa.top, (wa.bottom - h).max(wa.top));
+                    (x, y, w, h)
+                } else {
+                    let (cx, cy) = center_rect_on_cursor_monitor(default_w, default_h);
+                    (cx, cy, default_w, default_h)
+                }
+            } else {
+                let (cx, cy) = center_rect_on_cursor_monitor(default_w, default_h);
+                (cx, cy, default_w, default_h)
+            }
+        } else {
+            let (cx, cy) = center_rect_on_cursor_monitor(default_w, default_h);
+            (cx, cy, default_w, default_h)
+        };
     let title = if multi_instance {
         to_wide("ZeroHop [マルチ起動]")
     } else {
@@ -1484,7 +1774,7 @@ pub(crate) fn run_app(
             WS_EX_CONTROLPARENT,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             pos_x,
             pos_y,
             init_w,
@@ -1505,7 +1795,14 @@ pub(crate) fn run_app(
     }
 
     unsafe {
-        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(
+            hwnd,
+            if initial_maximized {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOW
+            },
+        );
         with_ui(|handles| focus_control(handles.login_name_edit));
 
         let mut msg: MSG = zeroed();

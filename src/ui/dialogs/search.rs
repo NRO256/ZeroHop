@@ -4,8 +4,8 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CreateWindowExW, ES_AUTOHSCROLL, IDCANCEL, IDOK, LB_ADDSTRING, LB_GETCURSEL,
-    LB_RESETCONTENT, LB_SETCURSEL, LBN_DBLCLK, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, SendMessageW,
-    SetWindowTextW, WM_SETFONT, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
+    LB_RESETCONTENT, LB_SETCURSEL, LBN_DBLCLK, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, MoveWindow,
+    SendMessageW, SetWindowTextW, WM_SETFONT, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
     WS_VSCROLL,
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -15,8 +15,8 @@ use zerohop::domain::model::{PeerView, ThreadKey};
 use zerohop::domain::session_log::SearchHit;
 
 use super::{
-    ModalHandler, ModalSignal, create_button, create_checkbox, create_edit, create_static,
-    is_checked, run_modal_dialog,
+    ModalHandler, ModalSignal, create_button, create_checkbox, create_edit, create_label,
+    create_static, is_checked, run_modal_dialog_ex,
 };
 use crate::ui::a11y::set_cue_banner;
 use crate::ui::theme::scale_dpi;
@@ -38,10 +38,15 @@ struct SearchHandler {
     log_reader: SessionLogReader,
     active_thread: ThreadKey,
     peer_names: Vec<(String, String)>,
+    dpi: u32,
+    hwnd_label: HWND,
     hwnd_query: HWND,
+    hwnd_run: HWND,
     hwnd_current_only: HWND,
     hwnd_list: HWND,
     hwnd_status: HWND,
+    hwnd_jump: HWND,
+    hwnd_close: HWND,
     hits: Vec<SearchHit>,
     last_query: Zeroizing<String>,
     jump_target: Option<(ThreadKey, usize)>,
@@ -139,6 +144,46 @@ impl ModalHandler for SearchHandler {
         }
     }
 
+    fn on_size(&mut self, _dlg: HWND, cw: i32, ch: i32) {
+        let s = |v| scale_dpi(v, self.dpi);
+        let pad = s(16);
+        let full_w = (cw - pad * 2).max(s(260));
+        let run_w = s(102);
+        let query_w = (full_w - run_w - s(10)).max(s(140));
+        let btn_h = s(30);
+        let status_h = s(20);
+        let btn_y = (ch - pad - btn_h).max(s(180));
+        let status_y = btn_y - s(8) - status_h;
+        let list_y = s(102);
+        let list_h = (status_y - s(8) - list_y).max(s(80));
+        let close_w = s(100);
+        let jump_w = s(140);
+        unsafe {
+            MoveWindow(self.hwnd_label, pad, s(14), full_w, s(20), 1);
+            MoveWindow(self.hwnd_query, pad, s(38), query_w, s(26), 1);
+            MoveWindow(self.hwnd_run, pad + query_w + s(10), s(36), run_w, btn_h, 1);
+            MoveWindow(self.hwnd_current_only, pad, s(72), full_w, s(22), 1);
+            MoveWindow(self.hwnd_list, pad, list_y, full_w, list_h, 1);
+            MoveWindow(self.hwnd_status, pad, status_y, full_w, status_h, 1);
+            MoveWindow(
+                self.hwnd_jump,
+                cw - pad - close_w - s(8) - jump_w,
+                btn_y,
+                jump_w,
+                btn_h,
+                1,
+            );
+            MoveWindow(
+                self.hwnd_close,
+                cw - pad - close_w,
+                btn_y,
+                close_w,
+                btn_h,
+                1,
+            );
+        }
+    }
+
     fn on_command(&mut self, _dlg: HWND, id: usize, code: u32) -> ModalSignal {
         if id == IDC_DLG_SEARCH_LIST && code == LBN_DBLCLK {
             return self.select_current_and_close();
@@ -180,15 +225,16 @@ pub(crate) fn show_search_dialog(
         .collect();
     let initial_q = initial_query.to_string();
 
-    let mut res = run_modal_dialog(
+    let mut res = run_modal_dialog_ex(
         parent,
         "セッション内メッセージ検索 - ZeroHop",
         620,
         430,
         dpi,
+        true,
         |dlg, hinst, ui_font, _| {
             let s = |v| scale_dpi(v, dpi);
-            let _lbl = create_static(
+            let hwnd_label = create_label(
                 dlg,
                 hinst,
                 ui_font,
@@ -207,7 +253,7 @@ pub(crate) fn show_search_dialog(
             );
             set_cue_banner(hwnd_query, "キーワード（送信者名または本文）");
 
-            let _btn_run = create_button(
+            let hwnd_run = create_button(
                 dlg,
                 hinst,
                 ui_font,
@@ -237,7 +283,6 @@ pub(crate) fn show_search_dialog(
                         | WS_VISIBLE
                         | WS_TABSTOP
                         | WS_VSCROLL
-                        | WS_BORDER
                         | (LBS_NOTIFY as u32)
                         | (LBS_NOINTEGRALHEIGHT as u32),
                     s(16),
@@ -262,7 +307,7 @@ pub(crate) fn show_search_dialog(
                 (s(16), s(320), s(572), s(20)),
             );
 
-            let _btn_jump = create_button(
+            let hwnd_jump = create_button(
                 dlg,
                 hinst,
                 ui_font,
@@ -271,7 +316,7 @@ pub(crate) fn show_search_dialog(
                 false,
                 (s(340), s(348), s(140), s(30)),
             );
-            let _btn_close = create_button(
+            let hwnd_close = create_button(
                 dlg,
                 hinst,
                 ui_font,
@@ -285,10 +330,15 @@ pub(crate) fn show_search_dialog(
                 log_reader,
                 active_thread,
                 peer_names,
+                dpi,
+                hwnd_label,
                 hwnd_query,
+                hwnd_run,
                 hwnd_current_only,
                 hwnd_list,
                 hwnd_status,
+                hwnd_jump,
+                hwnd_close,
                 hits: Vec::new(),
                 last_query: Zeroizing::new(initial_q.clone()),
                 jump_target: None,

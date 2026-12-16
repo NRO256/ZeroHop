@@ -10,8 +10,12 @@ use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, TRUE, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{COLOR_BTNFACE, GetSysColorBrush, HFONT};
+use windows_sys::Win32::Foundation::{
+    GlobalFree, HANDLE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    COLOR_BTNFACE, FillRect, GetSysColorBrush, HBRUSH, HDC, HFONT, SetBkColor, SetTextColor,
+};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -28,21 +32,25 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DC_HASDEFID, DM_GETDEFID, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
-    GWL_STYLE, GWLP_USERDATA, GetClassNameW, GetMessageW, GetNextDlgTabItem, GetWindowLongPtrW,
-    IDC_ARROW, IDCANCEL, IDOK, IDYES, IsDialogMessageW, LoadCursorW, MB_DEFBUTTON2,
-    MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, MessageBoxW, PostQuitMessage,
-    RegisterClassExW, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, TranslateMessage, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_KEYDOWN, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX,
+    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DC_HASDEFID, DM_GETDEFID,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
+    ES_READONLY, GWL_STYLE, GWLP_USERDATA, GetClassNameW, GetClientRect, GetMessageW,
+    GetNextDlgTabItem, GetWindowLongPtrW, IDC_ARROW, IDCANCEL, IDOK, IDYES, IsDialogMessageW,
+    LoadCursorW, MB_DEFBUTTON2, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MINMAXINFO, MSG,
+    MessageBoxW, PostQuitMessage, RegisterClassExW, SW_SHOW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_EX_TRANSPARENT,
+    WS_MAXIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use super::theme::{ThemeResources, apply_window_dwm_attributes, center_rect_on_parent, scale_dpi};
+use super::theme::{
+    ThemePalette, ThemeResources, apply_check_or_group_dark_theme, apply_control_dark_theme,
+    apply_window_dwm_attributes, center_rect_on_parent, is_dark_mode, is_high_contrast, scale_dpi,
+};
 use super::{APP_NAME, APP_VERSION, format_bytes_human, normalize_crlf, to_wide};
 
 pub(crate) use detail::{DetailDialogAction, DetailDialogInput, show_message_detail_dialog};
@@ -141,10 +149,17 @@ trait ModalHandler {
     fn default_button_id(&self) -> i32 {
         IDOK
     }
+    fn on_size(&mut self, _dlg: HWND, _cw: i32, _ch: i32) {}
 }
 
 struct ModalEnvelope<H: ModalHandler> {
     done: Cell<bool>,
+    resizable: bool,
+    min_w: i32,
+    min_h: i32,
+    dark_mode: bool,
+    bg_brush: HBRUSH,
+    surface_brush: HBRUSH,
     handler: RefCell<H>,
 }
 
@@ -157,6 +172,37 @@ unsafe extern "system" fn modal_wnd_proc<H: ModalHandler>(
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ModalEnvelope<H>;
         match msg {
+            WM_ERASEBKGND => {
+                if !ptr.is_null() && (*ptr).dark_mode && !(*ptr).bg_brush.is_null() {
+                    let hdc = wparam as HDC;
+                    let mut rc: RECT = zeroed();
+                    if GetClientRect(hwnd, &raw mut rc) != 0 {
+                        FillRect(hdc, &raw const rc, (*ptr).bg_brush);
+                        return 1;
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                if !ptr.is_null() && (*ptr).dark_mode && !(*ptr).bg_brush.is_null() {
+                    let hdc = wparam as HDC;
+                    let palette = ThemePalette::for_mode(true);
+                    SetTextColor(hdc, palette.text_color);
+                    SetBkColor(hdc, palette.bg_color);
+                    return (*ptr).bg_brush as LRESULT;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                if !ptr.is_null() && (*ptr).dark_mode && !(*ptr).surface_brush.is_null() {
+                    let hdc = wparam as HDC;
+                    let palette = ThemePalette::for_mode(true);
+                    SetTextColor(hdc, palette.text_color);
+                    SetBkColor(hdc, palette.surface_color);
+                    return (*ptr).surface_brush as LRESULT;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             DM_GETDEFID => {
                 if !ptr.is_null()
                     && let Ok(h) = (*ptr).handler.try_borrow()
@@ -165,6 +211,26 @@ unsafe extern "system" fn modal_wnd_proc<H: ModalHandler>(
                     return ((DC_HASDEFID as isize) << 16) | (def_id as isize & 0xFFFF);
                 }
                 0
+            }
+            WM_GETMINMAXINFO => {
+                if !ptr.is_null() && (*ptr).resizable && lparam != 0 {
+                    let mmi = &mut *(lparam as *mut MINMAXINFO);
+                    mmi.ptMinTrackSize.x = (*ptr).min_w;
+                    mmi.ptMinTrackSize.y = (*ptr).min_h;
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_SIZE => {
+                if !ptr.is_null() && (*ptr).resizable {
+                    let cw = (lparam & 0xFFFF) as i16 as i32;
+                    let ch = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                    if let Ok(mut h) = (*ptr).handler.try_borrow_mut() {
+                        h.on_size(hwnd, cw, ch);
+                    }
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_COMMAND => {
                 if !ptr.is_null() {
@@ -280,6 +346,18 @@ fn run_modal_dialog<H: ModalHandler>(
     dpi: u32,
     build: impl FnOnce(HWND, HANDLE, HFONT, HFONT) -> (H, HWND),
 ) -> H {
+    run_modal_dialog_ex(parent, title, width_96, height_96, dpi, false, build)
+}
+
+fn run_modal_dialog_ex<H: ModalHandler>(
+    parent: HWND,
+    title: &str,
+    width_96: i32,
+    height_96: i32,
+    dpi: u32,
+    resizable: bool,
+    build: impl FnOnce(HWND, HANDLE, HFONT, HFONT) -> (H, HWND),
+) -> H {
     let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
     let cls_w = ensure_modal_class_registered::<H>(hinst);
 
@@ -287,13 +365,23 @@ fn run_modal_dialog<H: ModalHandler>(
     let height = scale_dpi(height_96, dpi);
     let (x, y) = center_rect_on_parent(parent, width, height);
     let title_w = to_wide(title);
+    let style = if resizable {
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | WS_THICKFRAME | WS_MAXIMIZEBOX
+    } else {
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN
+    };
+    let ex_style = if resizable {
+        WS_EX_CONTROLPARENT
+    } else {
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT
+    };
 
     let dlg = unsafe {
         CreateWindowExW(
-            WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+            ex_style,
             cls_w.as_ptr(),
             title_w.as_ptr(),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            style,
             x,
             y,
             width,
@@ -305,16 +393,31 @@ fn run_modal_dialog<H: ModalHandler>(
         )
     };
 
-    let theme = ThemeResources::new(dpi);
-    let (handler, initial_focus) = build(dlg, hinst, theme.ui_font, theme.mono_font);
+    let dark_mode = is_dark_mode(is_high_contrast());
+    let theme = ThemeResources::new(dpi, dark_mode);
+    let (mut handler, initial_focus) = build(dlg, hinst, theme.ui_font, theme.mono_font);
     if dlg.is_null() {
         return handler;
     }
 
-    apply_window_dwm_attributes(dlg);
+    if resizable {
+        let mut rc: RECT = unsafe { zeroed() };
+        if unsafe { GetClientRect(dlg, &raw mut rc) } != 0 {
+            handler.on_size(dlg, rc.right - rc.left, rc.bottom - rc.top);
+        }
+    }
+
+    apply_window_dwm_attributes(dlg, dark_mode);
+    theme.apply_icons_to_window(dlg);
 
     let env = ModalEnvelope {
         done: Cell::new(false),
+        resizable,
+        min_w: width,
+        min_h: height,
+        dark_mode,
+        bg_brush: theme.bg_brush,
+        surface_brush: theme.surface_brush,
         handler: RefCell::new(handler),
     };
 
@@ -397,6 +500,56 @@ fn run_modal_dialog<H: ModalHandler>(
     env.handler.into_inner()
 }
 
+fn create_groupbox(
+    parent: HWND,
+    hinst: HANDLE,
+    font: HFONT,
+    text: &str,
+    bounds: (i32, i32, i32, i32),
+) -> HWND {
+    let hwnd = super::create_child_control(
+        &super::ChildControlSpec::new(
+            parent,
+            hinst,
+            super::ControlClass::Str("BUTTON"),
+            text,
+            WS_CHILD | WS_VISIBLE | (BS_GROUPBOX as u32),
+            0,
+            font,
+        )
+        .with_ex_style(WS_EX_TRANSPARENT)
+        .with_bounds(bounds),
+    );
+    let hc = is_high_contrast();
+    let dm = is_dark_mode(hc);
+    if dm {
+        apply_check_or_group_dark_theme(hwnd, hc, true);
+    }
+    hwnd
+}
+
+fn create_label(
+    parent: HWND,
+    hinst: HANDLE,
+    font: HFONT,
+    id: usize,
+    text: &str,
+    bounds: (i32, i32, i32, i32),
+) -> HWND {
+    super::create_child_control(
+        &super::ChildControlSpec::new(
+            parent,
+            hinst,
+            super::ControlClass::Str("STATIC"),
+            text,
+            WS_CHILD | WS_VISIBLE | SS_LEFT,
+            id,
+            font,
+        )
+        .with_bounds(bounds),
+    )
+}
+
 fn create_static(
     parent: HWND,
     hinst: HANDLE,
@@ -457,7 +610,7 @@ fn create_button(
     } else {
         BS_PUSHBUTTON as u32
     };
-    super::create_child_control(
+    let hwnd = super::create_child_control(
         &super::ChildControlSpec::new(
             parent,
             hinst,
@@ -468,7 +621,13 @@ fn create_button(
             font,
         )
         .with_bounds(bounds),
-    )
+    );
+    let hc = is_high_contrast();
+    let dm = is_dark_mode(hc);
+    if dm {
+        apply_control_dark_theme(hwnd, hc, true);
+    }
+    hwnd
 }
 
 fn create_checkbox(
@@ -492,6 +651,11 @@ fn create_checkbox(
         )
         .with_bounds(bounds),
     );
+    let hc = is_high_contrast();
+    let dm = is_dark_mode(hc);
+    if dm {
+        apply_check_or_group_dark_theme(hwnd, hc, true);
+    }
     unsafe {
         SendMessageW(
             hwnd,
@@ -679,11 +843,7 @@ fn show_readonly_info_modal(parent: HWND, args: ReadonlyInfoDialogArgs<'_>) {
                 body_font,
                 IDC_DLG_INFO_BODY,
                 &text_crlf,
-                WS_BORDER
-                    | WS_VSCROLL
-                    | (ES_MULTILINE as u32)
-                    | (ES_AUTOVSCROLL as u32)
-                    | (ES_READONLY as u32),
+                WS_VSCROLL | (ES_MULTILINE as u32) | (ES_AUTOVSCROLL as u32) | (ES_READONLY as u32),
                 (s(16), s(16), s(args.width_96 - 48), s(args.height_96 - 118)),
             );
             unsafe {

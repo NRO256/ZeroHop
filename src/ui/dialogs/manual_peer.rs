@@ -7,7 +7,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use zerohop::domain::validation::{ValidationError, validate_manual_peer_endpoint};
 
 use super::{
-    ModalHandler, ModalSignal, create_button, create_edit, create_static, run_modal_dialog,
+    ModalHandler, ModalSignal, create_button, create_edit, create_label, create_static,
+    run_modal_dialog,
 };
 use crate::ui::a11y::set_cue_banner;
 use crate::ui::theme::scale_dpi;
@@ -75,7 +76,7 @@ pub(crate) fn show_add_manual_peer_dialog(
         dpi,
         |dlg, hinst, ui_font, _| {
             let s = |v| scale_dpi(v, dpi);
-            let _lbl_ip = create_static(
+            let _lbl_ip = create_label(
                 dlg,
                 hinst,
                 ui_font,
@@ -94,7 +95,7 @@ pub(crate) fn show_add_manual_peer_dialog(
             );
             set_cue_banner(hwnd_ip, "例: 192.168.1.50 または 127.0.0.1");
 
-            let _lbl_port = create_static(
+            let _lbl_port = create_label(
                 dlg,
                 hinst,
                 ui_font,

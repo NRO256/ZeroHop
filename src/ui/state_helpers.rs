@@ -30,6 +30,7 @@ pub(crate) struct UiHandles {
     pub theme: ThemeResources,
 
     // ログイン画面コントロール群
+    pub login_card: HWND,
     pub login_title: HWND,
     pub login_subtitle: HWND,
     pub login_name_label: HWND,
@@ -48,15 +49,18 @@ pub(crate) struct UiHandles {
     pub main_peer_list: HWND,
     pub main_thread_header: HWND,
     pub main_notice: HWND,
+    pub main_notice_close_btn: HWND,
     pub main_chat_list: HWND,
     pub main_reply_label: HWND,
     pub main_reply_clear_btn: HWND,
+    pub main_input_hint: HWND,
     pub main_input_edit: HWND,
     pub main_send_btn: HWND,
     pub main_file_btn: HWND,
     pub main_statusbar: HWND,
 
     // ロック画面コントロール群 (Phase 2)
+    pub lock_card: HWND,
     pub lock_title: HWND,
     pub lock_guide: HWND,
     pub lock_pass_label: HWND,
@@ -67,8 +71,9 @@ pub(crate) struct UiHandles {
 }
 
 impl UiHandles {
-    pub fn login_controls(&self) -> [HWND; 12] {
+    pub fn login_controls(&self) -> [HWND; 13] {
         [
+            self.login_card,
             self.login_title,
             self.login_subtitle,
             self.login_name_label,
@@ -89,8 +94,8 @@ impl UiHandles {
             self.main_peer_label,
             self.main_peer_list,
             self.main_thread_header,
-            self.main_notice,
             self.main_chat_list,
+            self.main_input_hint,
             self.main_input_edit,
             self.main_send_btn,
             self.main_file_btn,
@@ -98,8 +103,9 @@ impl UiHandles {
         ]
     }
 
-    pub fn lock_controls(&self) -> [HWND; 7] {
+    pub fn lock_controls(&self) -> [HWND; 8] {
         [
+            self.lock_card,
             self.lock_title,
             self.lock_guide,
             self.lock_pass_label,
@@ -110,8 +116,9 @@ impl UiHandles {
         ]
     }
 
-    pub fn all_ui_font_controls(&self) -> [HWND; 27] {
+    pub fn all_ui_font_controls(&self) -> [HWND; 31] {
         [
+            self.login_card,
             self.login_subtitle,
             self.login_name_label,
             self.login_name_edit,
@@ -126,13 +133,16 @@ impl UiHandles {
             self.main_peer_label,
             self.main_peer_list,
             self.main_notice,
+            self.main_notice_close_btn,
             self.main_chat_list,
             self.main_reply_label,
             self.main_reply_clear_btn,
+            self.main_input_hint,
             self.main_input_edit,
             self.main_send_btn,
             self.main_file_btn,
             self.main_statusbar,
+            self.lock_card,
             self.lock_guide,
             self.lock_pass_label,
             self.lock_pass_edit,
@@ -181,6 +191,7 @@ pub(crate) struct UiState {
     pub notice_text: String,
     pub dpi: u32,
     pub high_contrast: bool,
+    pub dark_mode: bool,
     pub modal_open: bool,
     pub last_focus: HWND,
     pub window_alive: Arc<AtomicBool>,
@@ -203,6 +214,8 @@ pub(crate) struct UiState {
     pub last_peer_list_sel: Option<usize>,
     pub uia_alert_limiter: UiaAlertLimiter,
     pub pending_reply: Option<ReplyReference>,
+    pub peer_pane_width_96: i32,
+    pub splitter_dragging: bool,
 }
 
 impl UiState {

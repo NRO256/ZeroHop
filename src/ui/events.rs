@@ -12,8 +12,8 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetForegroundWindow,
-    IDI_APPLICATION, IsIconic, KillTimer, LoadIconW, SendMessageW, SetMenu, SetTimer,
-    SetWindowTextW,
+    HICON, ICON_SMALL, IDI_APPLICATION, IsIconic, KillTimer, LoadIconW, SendMessageW, SetMenu,
+    SetTimer, SetWindowTextW, WM_GETICON,
 };
 
 use zerohop::app::state::{AppEvent, AppStateKind};
@@ -73,7 +73,12 @@ fn show_balloon_notification(hwnd: HWND, tray_icon_added: &mut bool, title: &str
 
     if !*tray_icon_added {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+        let win_icon = unsafe { SendMessageW(hwnd, WM_GETICON, ICON_SMALL as usize, 0) as HICON };
+        nid.hIcon = if !win_icon.is_null() {
+            win_icon
+        } else {
+            unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }
+        };
         write_utf16_buf(nid.szTip.as_mut_ptr(), nid.szTip.len() as i32, "ZeroHop");
         unsafe {
             if Shell_NotifyIconW(NIM_ADD, &raw const nid) != 0 {
@@ -153,10 +158,6 @@ fn handle_login_succeeded(
         reset_login_form(handles, false);
         show_login_controls(handles, false);
         show_lock_controls(handles, false);
-        unsafe {
-            SetMenu(hwnd, handles.hmenu_main);
-            windows_sys::Win32::UI::WindowsAndMessaging::DrawMenuBar(hwnd);
-        }
         sync_menu_enabled_state(handles.hmenu_main, AppStateKind::LoggedIn);
         sync_status_menu_check(handles.hmenu_status, state.status);
         sync_option_menu_checks(handles.hmenu_main, &state.config);
@@ -169,9 +170,14 @@ fn handle_login_succeeded(
         state.pending_reply = None;
         state.sound.mark_login_at(Instant::now());
         play_sound_if_allowed(&mut state.sound, SoundEvent::Login, &state.config, false);
-        (lv, handles.main_input_edit)
+        (handles.hmenu_main, lv, handles.main_input_edit)
     });
-    if let Some((lv, focus_target)) = post {
+    if let Some((hmenu_main, lv, focus_target)) = post {
+        unsafe {
+            SetMenu(hwnd, hmenu_main);
+            windows_sys::Win32::UI::WindowsAndMessaging::DrawMenuBar(hwnd);
+        }
+        super::relayout_all_views(hwnd);
         apply_virtual_listview_sync(lv);
         focus_control(focus_target);
     }
@@ -569,8 +575,6 @@ fn handle_logout_completed(hwnd: HWND) {
             let empty = to_wide("");
             SetWindowTextW(handles.lock_pass_edit, empty.as_ptr());
             SetWindowTextW(handles.lock_status, empty.as_ptr());
-            SetMenu(hwnd, null_mut());
-            windows_sys::Win32::UI::WindowsAndMessaging::DrawMenuBar(hwnd);
         }
         sync_menu_enabled_state(handles.hmenu_main, AppStateKind::LoggedOut);
         show_lock_controls(handles, false);
@@ -587,6 +591,11 @@ fn handle_logout_completed(hwnd: HWND) {
         )
     });
     if let Some((clear_args, focus_target, kill_debounce, kill_contended)) = post {
+        unsafe {
+            SetMenu(hwnd, null_mut());
+            windows_sys::Win32::UI::WindowsAndMessaging::DrawMenuBar(hwnd);
+        }
+        super::relayout_all_views(hwnd);
         apply_session_teardown_post(hwnd, clear_args, kill_debounce, kill_contended);
         focus_control(focus_target);
     }

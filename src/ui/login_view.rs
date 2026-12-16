@@ -10,9 +10,9 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, ES_AUTOHSCROLL,
-    ES_PASSWORD, MoveWindow, SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON,
+    ES_AUTOHSCROLL, ES_PASSWORD, MoveWindow, SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW,
+    ShowWindow, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_TRANSPARENT, WS_TABSTOP, WS_VISIBLE,
 };
 
 use zerohop::app::state::{AppStateKind, UiCommand};
@@ -25,10 +25,11 @@ use super::a11y::{focus_control, safe_disable_window, set_cue_banner};
 use super::state_helpers::{UiHandles, with_ui, with_ui_and_state_mut};
 use super::theme::scale_dpi;
 use super::{
-    ChildControlSpec, ControlClass, IDC_LOGIN_CANCEL, IDC_LOGIN_NAME_EDIT, IDC_LOGIN_NAME_LABEL,
-    IDC_LOGIN_OPTIONS, IDC_LOGIN_PASS_EDIT, IDC_LOGIN_PASS_GUIDE, IDC_LOGIN_PASS_LABEL,
-    IDC_LOGIN_SHOW_PASS, IDC_LOGIN_STATUS, IDC_LOGIN_SUBMIT, IDC_LOGIN_SUBTITLE, IDC_LOGIN_TITLE,
-    create_child_control, read_window_text, read_window_text_zeroizing, to_wide,
+    ChildControlSpec, ControlClass, IDC_LOGIN_CANCEL, IDC_LOGIN_CARD, IDC_LOGIN_NAME_EDIT,
+    IDC_LOGIN_NAME_LABEL, IDC_LOGIN_OPTIONS, IDC_LOGIN_PASS_EDIT, IDC_LOGIN_PASS_GUIDE,
+    IDC_LOGIN_PASS_LABEL, IDC_LOGIN_SHOW_PASS, IDC_LOGIN_STATUS, IDC_LOGIN_SUBMIT,
+    IDC_LOGIN_SUBTITLE, IDC_LOGIN_TITLE, create_child_control, read_window_text,
+    read_window_text_zeroizing, to_wide,
 };
 
 const PASSWORD_MASK_CHAR: usize = 0x25CF; // ●
@@ -40,8 +41,21 @@ pub(crate) fn create_login_controls(
     bold_font: HFONT,
 ) -> LoginControlHandles {
     let static_style = WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX;
+    let label_style = WS_CHILD | WS_VISIBLE | SS_LEFT;
     let edit_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | (ES_AUTOHSCROLL as u32);
 
+    let card = create_child_control(
+        &ChildControlSpec::new(
+            hwnd_parent,
+            hinst,
+            ControlClass::Str("BUTTON"),
+            "",
+            WS_CHILD | WS_VISIBLE | (BS_GROUPBOX as u32),
+            IDC_LOGIN_CARD,
+            ui_font,
+        )
+        .with_ex_style(WS_EX_TRANSPARENT),
+    );
     let title = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
         hinst,
@@ -65,7 +79,7 @@ pub(crate) fn create_login_controls(
         hinst,
         ControlClass::Str("STATIC"),
         "表示名 (1〜32文字)(&N):",
-        static_style,
+        label_style,
         IDC_LOGIN_NAME_LABEL,
         ui_font,
     ));
@@ -91,7 +105,7 @@ pub(crate) fn create_login_controls(
         hinst,
         ControlClass::Str("STATIC"),
         "パスワード / ルーム共通鍵 (8文字以上)(&P):",
-        static_style,
+        label_style,
         IDC_LOGIN_PASS_LABEL,
         ui_font,
     ));
@@ -144,12 +158,13 @@ pub(crate) fn create_login_controls(
         hinst,
         ControlClass::Str("BUTTON"),
         "キャンセル(&C)",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_PUSHBUTTON as u32),
+        WS_CHILD | WS_TABSTOP | (BS_PUSHBUTTON as u32),
         IDC_LOGIN_CANCEL,
         ui_font,
     ));
     unsafe {
         EnableWindow(cancel, 0);
+        ShowWindow(cancel, SW_HIDE);
     }
     let options = create_child_control(&ChildControlSpec::new(
         hwnd_parent,
@@ -171,6 +186,7 @@ pub(crate) fn create_login_controls(
     ));
 
     LoginControlHandles {
+        card,
         title,
         subtitle,
         name_label,
@@ -187,6 +203,7 @@ pub(crate) fn create_login_controls(
 }
 
 pub(crate) struct LoginControlHandles {
+    pub card: HWND,
     pub title: HWND,
     pub subtitle: HWND,
     pub name_label: HWND,
@@ -203,12 +220,23 @@ pub(crate) struct LoginControlHandles {
 
 pub(crate) fn layout_login_controls(handles: &UiHandles, client_w: i32, client_h: i32, dpi: u32) {
     let s = |v| scale_dpi(v, dpi);
-    let card_w = s(500).min((client_w - s(48)).max(s(320)));
-    let x = ((client_w - card_w) / 2).max(s(20));
-    let total_h = s(370);
-    let mut y = ((client_h - total_h) / 2).max(s(24));
+    let card_w = s(500).min((client_w - s(88)).max(s(320)));
+    let x = ((client_w - card_w) / 2).max(s(36));
+    let total_h = s(376);
+    let mut y = ((client_h - total_h) / 2).max(s(36));
+    let pad_x = s(28);
+    let pad_top = s(22);
+    let pad_bottom = s(18);
 
     unsafe {
+        MoveWindow(
+            handles.login_card,
+            x - pad_x,
+            y - pad_top,
+            card_w + pad_x * 2,
+            total_h + pad_top + pad_bottom,
+            1,
+        );
         MoveWindow(handles.login_title, x, y, card_w, s(28), 1);
         y += s(32);
         MoveWindow(handles.login_subtitle, x, y, card_w, s(42), 1);
@@ -250,7 +278,11 @@ pub(crate) fn show_login_controls(handles: &UiHandles, visible: bool) {
     let cmd = if visible { SW_SHOW } else { SW_HIDE };
     unsafe {
         for hwnd in handles.login_controls() {
-            ShowWindow(hwnd, cmd);
+            if visible && hwnd == handles.login_cancel {
+                ShowWindow(hwnd, SW_HIDE);
+            } else {
+                ShowWindow(hwnd, cmd);
+            }
         }
     }
 }
@@ -318,6 +350,7 @@ pub(crate) fn reset_login_form(handles: &UiHandles, focus_name: bool) {
 pub(crate) fn set_authenticating_ui(handles: &UiHandles, authenticating: bool) {
     if authenticating {
         unsafe {
+            ShowWindow(handles.login_cancel, SW_SHOW);
             EnableWindow(handles.login_cancel, 1);
         }
         focus_control(handles.login_cancel);
@@ -347,6 +380,9 @@ pub(crate) fn set_authenticating_ui(handles: &UiHandles, authenticating: bool) {
             }
         }
         safe_disable_window(handles.login_cancel, handles.login_pass_edit);
+        unsafe {
+            ShowWindow(handles.login_cancel, SW_HIDE);
+        }
     }
 }
 

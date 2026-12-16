@@ -2,11 +2,13 @@
 
 use std::ptr::null;
 
-use windows_sys::Win32::Foundation::LPARAM;
+use windows_sys::Win32::Foundation::{LPARAM, LRESULT};
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::Controls::{
-    LVIF_TEXT, LVM_ENSUREVISIBLE, LVM_GETCOUNTPERPAGE, LVM_GETTOPINDEX, LVM_REDRAWITEMS,
-    LVM_SETITEMCOUNT, LVSICF_NOSCROLL, NMLVDISPINFOW,
+    CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDDS_SUBITEM, CDRF_DODEFAULT, CDRF_NEWFONT,
+    CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYSUBITEMDRAW, LVIF_TEXT, LVM_ENSUREVISIBLE, LVM_GETCOUNTPERPAGE,
+    LVM_GETTOPINDEX, LVM_REDRAWITEMS, LVM_SETITEMCOUNT, LVSICF_NOSCROLL, NMLVCUSTOMDRAW,
+    NMLVDISPINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetParent, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SendMessageW,
@@ -21,6 +23,7 @@ use zerohop::domain::validation::contains_mention;
 
 use super::super::a11y::{focus_control, focus_listview_item, get_selected_listview_index};
 use super::super::state_helpers::{UiHandles, UiState, with_ui_and_state_mut};
+use super::super::theme::ThemePalette;
 use super::super::transfer_ui::sync_file_transfer_button;
 use super::super::{
     format_unix_time_hms, resolve_migrated_thread, summarize_message_body, to_wide, write_utf16_buf,
@@ -250,6 +253,86 @@ pub(crate) fn handle_lv_getdispinfo(lparam: LPARAM, state: &UiState) -> bool {
             true
         }
     }
+}
+
+/// 仮想 ListView のカスタム描画（ゼブラストライプ・自分／相手色分け・メンション強調・状態色）。
+pub(crate) fn handle_lv_customdraw(lparam: LPARAM, state: &UiState) -> LRESULT {
+    if lparam == 0 || state.high_contrast {
+        return CDRF_DODEFAULT as LRESULT;
+    }
+    let cd = unsafe { &mut *(lparam as *mut NMLVCUSTOMDRAW) };
+    let stage = cd.nmcd.dwDrawStage;
+    if stage == CDDS_PREPAINT {
+        return CDRF_NOTIFYITEMDRAW as LRESULT;
+    }
+    if stage == CDDS_ITEMPREPAINT {
+        return CDRF_NOTIFYSUBITEMDRAW as LRESULT;
+    }
+    if stage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM) {
+        let row = cd.nmcd.dwItemSpec;
+        let col = cd.iSubItem;
+        let palette = ThemePalette::for_mode(state.dark_mode);
+        let base_bg = if row.is_multiple_of(2) {
+            palette.lv_row_even
+        } else {
+            palette.lv_row_odd
+        };
+        let mut bg = base_bg;
+        let mut fg = palette.text_color;
+
+        if let TryReadMessage::Hit((is_self, is_mentioned, is_deleted, is_err, is_ok)) = state
+            .log_reader
+            .try_with_message(&state.active_thread, row, |m| {
+                let is_self = !matches!(m.delivery, DeliveryState::Received);
+                let is_mentioned = !m.is_deleted
+                    && matches!(m.delivery, DeliveryState::Received)
+                    && contains_mention(&m.body, &state.display_name);
+                let is_err = matches!(
+                    &m.delivery,
+                    DeliveryState::DirectFailed
+                        | DeliveryState::Broadcast {
+                            target_count: 0,
+                            ..
+                        }
+                ) || matches!(
+                    &m.delivery,
+                    DeliveryState::Broadcast { failed_peers, .. } if !failed_peers.is_empty()
+                );
+                let is_ok = matches!(&m.delivery, DeliveryState::DirectDelivered)
+                    || matches!(
+                        &m.delivery,
+                        DeliveryState::Broadcast {
+                            target_count,
+                            acked_peers,
+                            failed_peers,
+                        } if *target_count > 0
+                            && failed_peers.is_empty()
+                            && acked_peers.len() >= *target_count
+                    );
+                (is_self, is_mentioned, m.is_deleted, is_err, is_ok)
+            })
+        {
+            if is_mentioned {
+                bg = palette.lv_mention_bg;
+            }
+            if is_deleted {
+                fg = palette.muted_text_color;
+            } else {
+                match col {
+                    0 if is_self => fg = palette.lv_self_sender,
+                    2 => fg = palette.muted_text_color,
+                    3 if is_err => fg = palette.lv_status_err,
+                    3 if is_ok => fg = palette.lv_status_ok,
+                    3 => fg = palette.muted_text_color,
+                    _ => {}
+                }
+            }
+        }
+        cd.clrTextBk = bg;
+        cd.clrText = fg;
+        return CDRF_NEWFONT as LRESULT;
+    }
+    CDRF_DODEFAULT as LRESULT
 }
 
 pub(crate) fn handle_peer_list_selchange() {

@@ -7,10 +7,13 @@ mod layout;
 
 use std::ptr::null;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::Controls::SB_SETTEXTW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, SetWindowTextW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, GetParent, SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow,
+};
 
 use zerohop::app::state::AppStateKind;
 use zerohop::domain::model::ThreadKey;
@@ -23,17 +26,18 @@ pub(crate) use actions::{
     send_current_input,
 };
 pub(crate) use chat_list::{
-    apply_virtual_listview_sync, handle_lv_getdispinfo, handle_peer_list_selchange,
-    jump_to_search_hit, prepare_virtual_listview_sync, refresh_peer_list,
+    apply_virtual_listview_sync, handle_lv_customdraw, handle_lv_getdispinfo,
+    handle_peer_list_selchange, jump_to_search_hit, prepare_virtual_listview_sync,
+    refresh_peer_list,
 };
 pub(crate) use context_menu::{
     show_chat_list_context_menu, show_mention_picker_menu, show_peer_list_context_menu,
 };
 pub(crate) use layout::{
     ClearMainControlsArgs, InputTabAction, apply_clear_main_controls, classify_input_tab_key,
-    clear_pending_reply_and_relayout, create_main_controls, extract_clear_main_args,
-    is_input_ime_composing, layout_main_controls, remove_main_subclasses, show_main_controls,
-    sync_reply_bar,
+    clear_pending_reply_and_relayout, compute_peer_pane_bounds, create_main_controls,
+    extract_clear_main_args, is_input_ime_composing, layout_main_controls, remove_main_subclasses,
+    show_main_controls, sync_reply_bar,
 };
 
 pub(crate) struct LvSyncArgs {
@@ -46,8 +50,31 @@ pub(crate) struct LvSyncArgs {
 pub(crate) fn set_notice_text(handles: &UiHandles, state: &mut UiState, text: &str) {
     state.notice_text = text.to_string();
     let w = to_wide(text);
+    let show = state.app_state == AppStateKind::LoggedIn && !text.trim().is_empty();
     unsafe {
         SetWindowTextW(handles.main_notice, w.as_ptr());
+        if !show {
+            let focused = GetFocus();
+            if focused == handles.main_notice || focused == handles.main_notice_close_btn {
+                SetFocus(handles.main_input_edit);
+            }
+        }
+        let cmd = if show { SW_SHOW } else { SW_HIDE };
+        ShowWindow(handles.main_notice, cmd);
+        ShowWindow(handles.main_notice_close_btn, cmd);
+        let parent = GetParent(handles.main_notice);
+        if !parent.is_null() {
+            let mut rc: RECT = std::mem::zeroed();
+            if GetClientRect(parent, &raw mut rc) != 0 {
+                layout_main_controls(
+                    handles,
+                    rc.right,
+                    rc.bottom,
+                    state.dpi,
+                    state.peer_pane_width_96,
+                );
+            }
+        }
         let _ = InvalidateRect(handles.main_notice, null(), 1);
     }
 }

@@ -1,11 +1,12 @@
-//! テーマ・DPIスケーリング・フォント・ハイコントラスト・アイコン・配置管理。
+//! テーマ・DPIスケーリング・フォント・ライト／ダーク動的追従・ハイコントラスト・アイコン・配置管理。
 
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontIndirectW, CreateSolidBrush, DEFAULT_CHARSET,
@@ -13,11 +14,16 @@ use windows_sys::Win32::Graphics::Gdi::{
     HBRUSH, HFONT, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow, OUT_DEFAULT_PRECIS, ReleaseDC, TEXTMETRICW,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows_sys::Win32::UI::Controls::SetWindowTheme;
+use windows_sys::Win32::UI::Controls::{
+    LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, SetWindowTheme,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetCursorPos, GetWindowRect, HICON, ICON_BIG, ICON_SMALL, IDI_APPLICATION,
-    LoadIconW, SPI_GETHIGHCONTRAST, SendMessageW, SystemParametersInfoW, WM_SETICON,
+    DestroyIcon, GetCursorPos, GetSystemMetrics, GetWindowRect, HICON, ICON_BIG, ICON_SMALL,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, SM_CXICON, SM_CXSMICON,
+    SM_CYICON, SM_CYSMICON, SPI_GETHIGHCONTRAST, SendMessageW, SystemParametersInfoW, WM_SETICON,
 };
 
 use super::to_wide;
@@ -26,8 +32,57 @@ pub(crate) const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-pub(crate) const CLR_NOTICE_TEXT: u32 = rgb(130, 60, 0);
-pub(crate) const CLR_NOTICE_BG: u32 = rgb(255, 248, 224);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ThemePalette {
+    pub bg_color: u32,
+    pub surface_color: u32,
+    pub text_color: u32,
+    pub muted_text_color: u32,
+    pub notice_text_color: u32,
+    pub notice_bg_color: u32,
+    pub lv_row_even: u32,
+    pub lv_row_odd: u32,
+    pub lv_mention_bg: u32,
+    pub lv_self_sender: u32,
+    pub lv_status_ok: u32,
+    pub lv_status_err: u32,
+}
+
+impl ThemePalette {
+    pub const fn for_mode(dark_mode: bool) -> Self {
+        if dark_mode {
+            Self {
+                bg_color: rgb(32, 32, 32),
+                surface_color: rgb(43, 43, 43),
+                text_color: rgb(240, 240, 240),
+                muted_text_color: rgb(168, 176, 186),
+                notice_text_color: rgb(255, 224, 150),
+                notice_bg_color: rgb(72, 54, 16),
+                lv_row_even: rgb(30, 30, 30),
+                lv_row_odd: rgb(38, 40, 44),
+                lv_mention_bg: rgb(68, 56, 22),
+                lv_self_sender: rgb(110, 180, 255),
+                lv_status_ok: rgb(79, 209, 181),
+                lv_status_err: rgb(255, 128, 120),
+            }
+        } else {
+            Self {
+                bg_color: rgb(243, 243, 243),
+                surface_color: rgb(255, 255, 255),
+                text_color: rgb(24, 24, 24),
+                muted_text_color: rgb(90, 99, 112),
+                notice_text_color: rgb(130, 60, 0),
+                notice_bg_color: rgb(255, 248, 224),
+                lv_row_even: rgb(255, 255, 255),
+                lv_row_odd: rgb(246, 248, 252),
+                lv_mention_bg: rgb(255, 246, 214),
+                lv_self_sender: rgb(10, 88, 202),
+                lv_status_ok: rgb(15, 118, 110),
+                lv_status_err: rgb(180, 35, 24),
+            }
+        }
+    }
+}
 
 pub(crate) fn scale_dpi(px: i32, dpi: u32) -> i32 {
     let safe_dpi = if dpi == 0 { 96 } else { dpi };
@@ -46,6 +101,28 @@ pub(crate) fn is_high_contrast() -> bool {
         )
     };
     ok != 0 && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0
+}
+
+pub(crate) fn is_dark_mode(high_contrast: bool) -> bool {
+    if high_contrast {
+        return false;
+    }
+    let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let value_name = to_wide("AppsUseLightTheme");
+    let mut data: u32 = 1;
+    let mut data_size = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut data).cast(),
+            &raw mut data_size,
+        )
+    };
+    status == 0 && data == 0
 }
 
 unsafe extern "system" fn enum_font_callback(
@@ -153,8 +230,35 @@ pub(crate) fn create_mono_font(dpi: u32) -> HFONT {
 }
 
 pub(crate) fn extract_app_icons() -> (HICON, HICON, bool) {
-    let fallback = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
-    (fallback, fallback, false)
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        let icon_res_id = std::ptr::without_provenance::<u16>(1);
+        let big_w = GetSystemMetrics(SM_CXICON).max(32);
+        let big_h = GetSystemMetrics(SM_CYICON).max(32);
+        let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
+        let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
+        let large = LoadImageW(
+            hinst,
+            icon_res_id,
+            IMAGE_ICON,
+            big_w,
+            big_h,
+            LR_DEFAULTCOLOR,
+        ) as HICON;
+        let small =
+            LoadImageW(hinst, icon_res_id, IMAGE_ICON, sm_w, sm_h, LR_DEFAULTCOLOR) as HICON;
+        if !large.is_null() && !small.is_null() {
+            return (large, small, true);
+        }
+        if !large.is_null() {
+            DestroyIcon(large);
+        }
+        if !small.is_null() {
+            DestroyIcon(small);
+        }
+        let fallback = LoadIconW(null_mut(), IDI_APPLICATION);
+        (fallback, fallback, false)
+    }
 }
 
 pub(crate) struct ThemeResources {
@@ -164,12 +268,17 @@ pub(crate) struct ThemeResources {
     pub icon_large: HICON,
     pub icon_small: HICON,
     pub icons_owned: bool,
+    pub dark_mode: bool,
+    pub palette: ThemePalette,
+    pub bg_brush: HBRUSH,
+    pub surface_brush: HBRUSH,
     pub notice_bg_brush: HBRUSH,
 }
 
 impl ThemeResources {
-    pub fn new(dpi: u32) -> Self {
+    pub fn new(dpi: u32, dark_mode: bool) -> Self {
         let (icon_large, icon_small, icons_owned) = extract_app_icons();
+        let palette = ThemePalette::for_mode(dark_mode);
         Self {
             ui_font: create_ui_font(dpi),
             bold_font: create_bold_font(dpi),
@@ -177,7 +286,36 @@ impl ThemeResources {
             icon_large,
             icon_small,
             icons_owned,
-            notice_bg_brush: unsafe { CreateSolidBrush(CLR_NOTICE_BG) },
+            dark_mode,
+            palette,
+            bg_brush: unsafe { CreateSolidBrush(palette.bg_color) },
+            surface_brush: unsafe { CreateSolidBrush(palette.surface_color) },
+            notice_bg_brush: unsafe { CreateSolidBrush(palette.notice_bg_color) },
+        }
+    }
+
+    pub fn update_dark_mode(&mut self, dark_mode: bool) {
+        if self.dark_mode == dark_mode {
+            return;
+        }
+        self.dark_mode = dark_mode;
+        self.palette = ThemePalette::for_mode(dark_mode);
+        let old_bg = self.bg_brush;
+        let old_surface = self.surface_brush;
+        let old_notice = self.notice_bg_brush;
+        self.bg_brush = unsafe { CreateSolidBrush(self.palette.bg_color) };
+        self.surface_brush = unsafe { CreateSolidBrush(self.palette.surface_color) };
+        self.notice_bg_brush = unsafe { CreateSolidBrush(self.palette.notice_bg_color) };
+        unsafe {
+            if !old_bg.is_null() {
+                DeleteObject(old_bg);
+            }
+            if !old_surface.is_null() {
+                DeleteObject(old_surface);
+            }
+            if !old_notice.is_null() {
+                DeleteObject(old_notice);
+            }
         }
     }
 
@@ -241,6 +379,14 @@ impl Drop for ThemeResources {
                 DeleteObject(self.mono_font);
                 self.mono_font = null_mut();
             }
+            if !self.bg_brush.is_null() {
+                DeleteObject(self.bg_brush);
+                self.bg_brush = null_mut();
+            }
+            if !self.surface_brush.is_null() {
+                DeleteObject(self.surface_brush);
+                self.surface_brush = null_mut();
+            }
             if !self.notice_bg_brush.is_null() {
                 DeleteObject(self.notice_bg_brush);
                 self.notice_bg_brush = null_mut();
@@ -260,7 +406,7 @@ impl Drop for ThemeResources {
     }
 }
 
-pub(crate) fn apply_listview_explorer_theme(hwnd_lv: HWND, high_contrast: bool) {
+pub(crate) fn apply_listview_explorer_theme(hwnd_lv: HWND, high_contrast: bool, dark_mode: bool) {
     if hwnd_lv.is_null() {
         return;
     }
@@ -270,23 +416,81 @@ pub(crate) fn apply_listview_explorer_theme(hwnd_lv: HWND, high_contrast: bool) 
             let _ = SetWindowTheme(hwnd_lv, empty.as_ptr(), empty.as_ptr());
         }
     } else {
-        let explorer = to_wide("Explorer");
+        let theme_name = if dark_mode {
+            to_wide("DarkMode_Explorer")
+        } else {
+            to_wide("Explorer")
+        };
+        let palette = ThemePalette::for_mode(dark_mode);
         unsafe {
-            let _ = SetWindowTheme(hwnd_lv, explorer.as_ptr(), null());
+            let _ = SetWindowTheme(hwnd_lv, theme_name.as_ptr(), null());
+            SendMessageW(hwnd_lv, LVM_SETBKCOLOR, 0, palette.lv_row_even as LPARAM);
+            SendMessageW(
+                hwnd_lv,
+                LVM_SETTEXTBKCOLOR,
+                0,
+                palette.lv_row_even as LPARAM,
+            );
+            SendMessageW(hwnd_lv, LVM_SETTEXTCOLOR, 0, palette.text_color as LPARAM);
         }
     }
 }
 
-pub(crate) fn apply_window_dwm_attributes(hwnd: HWND) {
+pub(crate) fn apply_control_dark_theme(hwnd: HWND, high_contrast: bool, dark_mode: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    if high_contrast {
+        let empty = to_wide("");
+        unsafe {
+            let _ = SetWindowTheme(hwnd, empty.as_ptr(), empty.as_ptr());
+        }
+    } else {
+        let theme_name = if dark_mode {
+            to_wide("DarkMode_Explorer")
+        } else {
+            to_wide("Explorer")
+        };
+        unsafe {
+            let _ = SetWindowTheme(hwnd, theme_name.as_ptr(), null());
+        }
+    }
+}
+
+/// チェックボックス・グループボックスのダークモード時黒文字固定を解除し WM_CTLCOLOR 色を有効化する。
+pub(crate) fn apply_check_or_group_dark_theme(hwnd: HWND, high_contrast: bool, dark_mode: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    if high_contrast || dark_mode {
+        let empty = to_wide("");
+        unsafe {
+            let _ = SetWindowTheme(hwnd, empty.as_ptr(), empty.as_ptr());
+        }
+    } else {
+        unsafe {
+            let _ = SetWindowTheme(hwnd, null(), null());
+        }
+    }
+}
+
+pub(crate) fn apply_window_dwm_attributes(hwnd: HWND, dark_mode: bool) {
     if hwnd.is_null() {
         return;
     }
     let corner = DWMWCP_ROUND;
+    let dark_flag: i32 = i32::from(dark_mode);
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
             (&raw const corner).cast(),
+            size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&raw const dark_flag).cast(),
             size_of::<i32>() as u32,
         );
     }
