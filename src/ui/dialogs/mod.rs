@@ -581,7 +581,7 @@ fn create_edit(
     style: u32,
     bounds: (i32, i32, i32, i32),
 ) -> HWND {
-    super::create_child_control(
+    let hwnd = super::create_child_control(
         &super::ChildControlSpec::new(
             parent,
             hinst,
@@ -593,7 +593,13 @@ fn create_edit(
         )
         .with_ex_style(WS_EX_CLIENTEDGE)
         .with_bounds(bounds),
-    )
+    );
+    let hc = is_high_contrast();
+    let dm = is_dark_mode(hc);
+    if dm {
+        apply_control_dark_theme(hwnd, hc, true);
+    }
+    hwnd
 }
 
 fn create_button(
@@ -842,13 +848,16 @@ fn show_readonly_info_modal(parent: HWND, args: ReadonlyInfoDialogArgs<'_>) {
                 hinst,
                 body_font,
                 IDC_DLG_INFO_BODY,
-                &text_crlf,
+                "",
                 WS_VSCROLL | (ES_MULTILINE as u32) | (ES_AUTOVSCROLL as u32) | (ES_READONLY as u32),
                 (s(16), s(16), s(args.width_96 - 48), s(args.height_96 - 118)),
             );
+            let mut text_w = to_wide(&text_crlf);
             unsafe {
                 SendMessageW(hwnd_edit, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
+                SetWindowTextW(hwnd_edit, text_w.as_ptr());
             }
+            text_w.zeroize();
             let hwnd_status = create_static(
                 dlg,
                 hinst,

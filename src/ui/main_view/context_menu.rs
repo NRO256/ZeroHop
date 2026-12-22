@@ -25,6 +25,10 @@ use super::{
     open_selected_message_detail, retry_selected_message, set_notice_text, sync_reply_bar,
 };
 
+fn escape_menu_ampersand(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
 fn run_popup_menu(
     hwnd_parent: HWND,
     x: i32,
@@ -146,9 +150,10 @@ pub(crate) fn show_chat_list_context_menu(hwnd_parent: HWND, lparam: LPARAM) {
     }
 
     let Some(cmd) = run_popup_menu(hwnd_parent, x, y, |hmenu| unsafe {
+        let escaped_sender = escape_menu_ampersand(&sender_name);
         let w_detail = to_wide("メッセージの詳細を表示(&V)");
         let w_reply = to_wide("このメッセージに返信(&R)");
-        let w_mention = to_wide(&format!("@{sender_name} でメンション(&M)"));
+        let w_mention = to_wide(&format!("@{escaped_sender} でメンション(&M)"));
         let w_copy = to_wide("本文をコピー(&C)");
         let w_retry = to_wide("未達メッセージを再送(&T)");
         let w_delete = to_wide("メッセージを削除(&D)");
@@ -310,7 +315,8 @@ pub(crate) fn show_mention_picker_menu(hwnd_parent: HWND) {
 
     let Some(selected_idx) = run_popup_menu(hwnd_parent, wr.left + 8, wr.top + 8, |hmenu| unsafe {
         for (i, name) in online.iter().enumerate() {
-            let label = to_wide(&format!("@{name}"));
+            let escaped = escape_menu_ampersand(name);
+            let label = to_wide(&format!("@{escaped}"));
             AppendMenuW(hmenu, MF_STRING, i + 1, label.as_ptr());
         }
     }) else {
@@ -352,7 +358,8 @@ pub(crate) fn show_peer_list_context_menu(hwnd_parent: HWND, lparam: LPARAM) {
     }
 
     let Some(cmd) = run_popup_menu(hwnd_parent, x, y, |hmenu| unsafe {
-        let w_mention = to_wide(&format!("@{display_name} でメンション(&M)"));
+        let escaped_name = escape_menu_ampersand(&display_name);
+        let w_mention = to_wide(&format!("@{escaped_name} でメンション(&M)"));
         AppendMenuW(hmenu, MF_STRING, 1, w_mention.as_ptr());
     }) else {
         return;
@@ -363,4 +370,16 @@ pub(crate) fn show_peer_list_context_menu(hwnd_parent: HWND, lparam: LPARAM) {
         focus_control(hwnd_input);
     }
     process_pending_file_offers(hwnd_parent);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_menu_ampersand;
+
+    #[test]
+    fn escape_menu_ampersand_doubles_every_ampersand() {
+        assert_eq!(escape_menu_ampersand("Alice"), "Alice");
+        assert_eq!(escape_menu_ampersand("A&B"), "A&&B");
+        assert_eq!(escape_menu_ampersand("R&D & QA"), "R&&D && QA");
+    }
 }

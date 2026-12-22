@@ -19,7 +19,7 @@ use super::{
     create_static, is_checked, run_modal_dialog_ex,
 };
 use crate::ui::a11y::set_cue_banner;
-use crate::ui::theme::scale_dpi;
+use crate::ui::theme::{apply_control_dark_theme, is_dark_mode, is_high_contrast, scale_dpi};
 use crate::ui::{format_unix_datetime, read_window_text_zeroizing, to_wide};
 
 const IDC_DLG_SEARCH_QUERY: usize = 4501;
@@ -297,6 +297,10 @@ pub(crate) fn show_search_dialog(
                 SendMessageW(h, WM_SETFONT, ui_font as usize, 1);
                 h
             };
+            let hc = is_high_contrast();
+            if is_dark_mode(hc) {
+                apply_control_dark_theme(hwnd_list, hc, true);
+            }
 
             let hwnd_status = create_static(
                 dlg,

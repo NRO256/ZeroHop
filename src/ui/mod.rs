@@ -45,13 +45,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetNextDlgTabItem, GetWindowPlacement, HTCLIENT, IDC_ARROW, IDC_SIZEWE,
     IsDialogMessageW, KillTimer, LBN_SELCHANGE, LoadCursorW, MB_ICONERROR, MB_OK, MINMAXINFO, MSG,
     MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOW, SW_SHOWMAXIMIZED,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetMenu, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLORBTN,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NOTIFY, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WM_TIMER,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW,
+    SW_SHOWMINIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor,
+    SetMenu, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WINDOWPLACEMENT,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NOTIFY, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED,
+    WM_TIMER, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT,
+    WS_OVERLAPPEDWINDOW,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -765,6 +766,10 @@ fn apply_dpi_change(hwnd: HWND, new_dpi: u32, suggested: &RECT) {
 fn apply_theme_to_main_controls(handles: &UiHandles, high_contrast: bool, dark_mode: bool) {
     apply_listview_explorer_theme(handles.main_chat_list, high_contrast, dark_mode);
     for ctrl in [
+        handles.login_name_edit,
+        handles.login_pass_edit,
+        handles.lock_pass_edit,
+        handles.main_notice,
         handles.main_peer_list,
         handles.main_input_edit,
         handles.login_submit,
@@ -1377,6 +1382,11 @@ fn handle_wm_contextmenu(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<L
     }
 }
 
+fn is_window_placement_maximized(show_cmd: u32, flags: u32) -> bool {
+    show_cmd == SW_SHOWMAXIMIZED as u32
+        || (show_cmd == SW_SHOWMINIMIZED as u32 && (flags & WPF_RESTORETOMAXIMIZED) != 0)
+}
+
 unsafe fn handle_wm_destroy(hwnd: HWND) -> LRESULT {
     unsafe {
         KillTimer(hwnd, TIMER_AUTO_AWAY);
@@ -1396,7 +1406,7 @@ unsafe fn handle_wm_destroy(hwnd: HWND) -> LRESULT {
                 state.config.window_y = Some(rc.top);
                 state.config.window_width = Some(w);
                 state.config.window_height = Some(h);
-                state.config.window_maximized = wp.showCmd == SW_SHOWMAXIMIZED as u32;
+                state.config.window_maximized = is_window_placement_maximized(wp.showCmd, wp.flags);
                 state.config.peer_pane_width = Some(state.peer_pane_width_96);
                 let _ = save_config(&state.paths, &state.config);
             }
@@ -1913,5 +1923,16 @@ mod tests {
         let mut tiny = [0xFFFFu16; 1];
         write_utf16_buf(tiny.as_mut_ptr(), 1, "abc");
         assert_eq!(tiny[0], 0);
+    }
+
+    #[test]
+    fn is_window_placement_maximized_preserves_state_when_minimized_from_maximized() {
+        assert!(is_window_placement_maximized(SW_SHOWMAXIMIZED as u32, 0));
+        assert!(is_window_placement_maximized(
+            SW_SHOWMINIMIZED as u32,
+            WPF_RESTORETOMAXIMIZED
+        ));
+        assert!(!is_window_placement_maximized(SW_SHOWMINIMIZED as u32, 0));
+        assert!(!is_window_placement_maximized(SW_SHOWNORMAL as u32, 0));
     }
 }

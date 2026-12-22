@@ -1,5 +1,5 @@
 ======================================================================
-  ZeroHop v1.1.0 - ご利用案内 (README)
+  ZeroHop v1.1.1 - ご利用案内 (README)
   作成者: NRO / Antigravity
   ライセンス: MIT License (同梱の LICENSE を参照)
   対象 OS: Windows 11 (x86_64)
@@ -128,6 +128,9 @@ ZeroHop は、サーバーを設置せず同一 LAN 内で安全に連絡を取�
   エラー・転送結果のスクリーンリーダー (UIA) 自動読み上げ
 - auto_logout_on_lock_minutes (既定 30, 範囲 0〜240): 画面ロック中の
   自動ログアウト・メモリ全消去までの分数 (0 で無効)
+- window_x / window_y / window_width / window_height / window_maximized /
+  peer_pane_width: メインウィンドウの位置・サイズ・最大化状態および
+  接続先ペイン幅 (通常起動終了時に自動保存・次回起動時に復元)
 
 ※ オプション設定ダイアログには「既定値に戻す」ボタンがあり、全項目を
    初期値へ戻して確認できます (「保存」を押すまで確定されません)。

@@ -18,7 +18,7 @@ use super::{
     ModalHandler, ModalSignal, create_button, create_checkbox, create_edit, create_groupbox,
     create_label, create_static, is_checked, run_modal_dialog,
 };
-use crate::ui::theme::scale_dpi;
+use crate::ui::theme::{apply_control_dark_theme, is_dark_mode, is_high_contrast, scale_dpi};
 use crate::ui::{read_window_text, to_wide};
 
 const IDC_DLG_OPT_NIC: usize = 4301;
@@ -338,6 +338,10 @@ pub(crate) fn show_options_dialog(
                     null_mut(),
                 )
             };
+            let hc = is_high_contrast();
+            if is_dark_mode(hc) {
+                apply_control_dark_theme(hwnd_nic, hc, true);
+            }
             unsafe {
                 SendMessageW(hwnd_nic, WM_SETFONT, ui_font as usize, 1);
                 let auto_w = to_wide("自動選択（物理NIC優先）");

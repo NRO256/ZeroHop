@@ -158,13 +158,16 @@ pub(crate) fn show_message_detail_dialog(
                 hinst,
                 ui_font,
                 IDC_DLG_DETAIL_BODY,
-                &body_crlf,
+                "",
                 WS_VSCROLL | (ES_MULTILINE as u32) | (ES_AUTOVSCROLL as u32) | (ES_READONLY as u32),
                 (s(16), edit_y, s(552), s(250)),
             );
+            let mut body_w = to_wide(&body_crlf);
             unsafe {
                 SendMessageW(hwnd_edit, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
+                SetWindowTextW(hwnd_edit, body_w.as_ptr());
             }
+            body_w.zeroize();
             let hwnd_status = create_static(
                 dlg,
                 hinst,

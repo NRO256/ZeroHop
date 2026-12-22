@@ -172,7 +172,8 @@ pub fn load_config(paths: &AppPaths) -> ConfigLoadResult {
         }
     };
 
-    match serde_json::from_str::<LocalConfig>(&content) {
+    match serde_json::from_str::<LocalConfig>(content.strip_prefix('\u{FEFF}').unwrap_or(&content))
+    {
         Ok(mut cfg) => {
             cfg.sanitize();
             ConfigLoadResult::Loaded(cfg)
@@ -378,5 +379,26 @@ mod tests {
         };
         zero_cfg.sanitize();
         assert_eq!(zero_cfg.auto_logout_on_lock_minutes, 0);
+    }
+
+    #[test]
+    fn load_config_accepts_utf8_bom_prefix() {
+        let dir = temp_test_dir("bom");
+        let paths = AppPaths::from_base_dir(dir.clone());
+        std::fs::write(
+            paths.config_path(),
+            "\u{FEFF}{\"udp_port\": 45300, \"tcp_port\": 45301, \"max_memory_mb\": 24}",
+        )
+        .unwrap();
+
+        match load_config(&paths) {
+            ConfigLoadResult::Loaded(cfg) => {
+                assert_eq!(cfg.udp_port, 45300);
+                assert_eq!(cfg.tcp_port, 45301);
+                assert_eq!(cfg.max_memory_mb, 24);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

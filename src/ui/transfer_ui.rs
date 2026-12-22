@@ -16,6 +16,10 @@ use super::to_wide;
 
 const MAX_UI_ACTIVE_TRANSFERS: usize = 4;
 
+fn count_active_outbound_transfers(transfers: &[ActiveUiTransfer]) -> usize {
+    transfers.iter().filter(|t| t.is_sending).count()
+}
+
 fn select_target_transfer(state: &UiState) -> Option<&ActiveUiTransfer> {
     if let ThreadKey::Peer(pid) = &state.active_thread
         && let Some(found) = state.active_transfers.iter().rfind(|t| &t.peer_id == pid)
@@ -62,7 +66,7 @@ pub(crate) fn start_send_file_flow(hwnd: HWND) {
         if state.app_state != AppStateKind::LoggedIn || state.modal_open {
             return None;
         }
-        if state.active_transfers.len() >= MAX_UI_ACTIVE_TRANSFERS {
+        if count_active_outbound_transfers(&state.active_transfers) >= MAX_UI_ACTIVE_TRANSFERS {
             set_notice_text(
                 handles,
                 state,
@@ -183,5 +187,32 @@ pub(crate) fn process_pending_file_offers(hwnd: HWND) {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActiveUiTransfer, MAX_UI_ACTIVE_TRANSFERS, count_active_outbound_transfers};
+
+    fn dummy_transfer(id: &str, is_sending: bool) -> ActiveUiTransfer {
+        ActiveUiTransfer {
+            transfer_id: id.to_string(),
+            peer_id: "peer-1".to_string(),
+            filename: "sample.bin".to_string(),
+            is_sending,
+        }
+    }
+
+    #[test]
+    fn count_active_outbound_transfers_ignores_inbound_transfers() {
+        let transfers = vec![
+            dummy_transfer("in-1", false),
+            dummy_transfer("in-2", false),
+            dummy_transfer("in-3", false),
+            dummy_transfer("in-4", false),
+            dummy_transfer("out-1", true),
+        ];
+        assert_eq!(count_active_outbound_transfers(&transfers), 1);
+        assert!(count_active_outbound_transfers(&transfers) < MAX_UI_ACTIVE_TRANSFERS);
     }
 }

@@ -358,6 +358,8 @@ fn handle_screen_unlock_result(hwnd: HWND, ok: bool) {
             show_lock_controls(handles, false);
             sync_menu_enabled_state(handles.hmenu_main, AppStateKind::LoggedIn);
             show_main_controls(handles, true);
+            let saved_notice = state.notice_text.clone();
+            set_notice_text(handles, state, &saved_notice);
             let active_clone = state.active_thread.clone();
             clear_unread_for_thread(state, &active_clone);
             state.total_log_bytes = state.log_reader.total_bytes();
@@ -368,6 +370,7 @@ fn handle_screen_unlock_result(hwnd: HWND, ok: bool) {
             (lv, handles.main_input_edit)
         });
         if let Some((lv, focus_target)) = post {
+            super::relayout_all_views(hwnd);
             apply_virtual_listview_sync(lv);
             focus_control(focus_target);
         }

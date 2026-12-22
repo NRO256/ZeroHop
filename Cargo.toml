@@ -1,6 +1,6 @@
 [package]
 name = "zerohop"
-version = "1.1.0"
+version = "1.1.1"
 authors = ["NRO / Antigravity"]
 edition = "2024"
 description = "Zero-persistence portable encrypted P2P LAN Messenger for Windows 11"

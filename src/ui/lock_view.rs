@@ -3,12 +3,10 @@
 use windows_sys::Win32::Foundation::{HANDLE, HWND};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
-use windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, ES_AUTOHSCROLL, ES_PASSWORD, MoveWindow, SW_HIDE,
-    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_EX_TRANSPARENT, WS_TABSTOP,
+    SW_SHOW, SetWindowTextW, ShowWindow, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_TRANSPARENT, WS_TABSTOP,
 };
 use zeroize::Zeroizing;
 
@@ -94,9 +92,6 @@ pub(crate) fn create_lock_controls(
         )
         .with_ex_style(WS_EX_CLIENTEDGE),
     );
-    unsafe {
-        SendMessageW(pass_edit, EM_SETLIMITTEXT, 256, 0);
-    }
     set_cue_banner(pass_edit, "ログイン時のパスワードを入力");
 
     let unlock_btn = create_child_control(&ChildControlSpec::new(
