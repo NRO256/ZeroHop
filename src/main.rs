@@ -84,9 +84,12 @@ fn main() {
         Some(guard)
     };
 
-    let Ok(app_paths) = AppPaths::from_current_exe() else {
+    let Ok(mut app_paths) = AppPaths::from_current_exe() else {
         return;
     };
+    if flags.multi_instance {
+        app_paths = app_paths.with_multi_instance_cache();
+    }
 
     crypto::kdf::install_emergency_panic_hook(app_paths.cache_dir());
     let _ = cache_wipe::wipe_cache_dir(&app_paths);

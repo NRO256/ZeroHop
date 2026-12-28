@@ -84,11 +84,11 @@ impl SearchHandler {
             for hit in &self.hits {
                 let thread_lbl = self.thread_label(&hit.thread);
                 let time_lbl = format_unix_datetime(hit.timestamp);
-                let line = format!(
+                let line = Zeroizing::new(format!(
                     "[{thread_lbl}] {time_lbl} {}: {}",
                     hit.sender_name, hit.preview
-                );
-                let line_w = to_wide(&line);
+                ));
+                let line_w = Zeroizing::new(to_wide(&line));
                 SendMessageW(self.hwnd_list, LB_ADDSTRING, 0, line_w.as_ptr() as LPARAM);
             }
             if !self.hits.is_empty() {

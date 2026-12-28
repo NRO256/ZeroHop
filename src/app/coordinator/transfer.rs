@@ -1,10 +1,11 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{ActiveSession, Coordinator, InternalMsg, emit_event};
 use crate::app::state::{AppEvent, AppStateKind};
@@ -26,6 +27,8 @@ use crate::storage::transfer_store::{
 
 const MAX_PENDING_FILE_OFFERS: usize = 16;
 const MAX_CONCURRENT_FILE_TRANSFERS: usize = 4;
+pub(super) const DEFAULT_FILE_OFFER_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const DEFAULT_FILE_TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) struct InboundFileOfferArgs<'a> {
     pub(super) peer_ip: IpAddr,
@@ -55,7 +58,15 @@ pub(super) struct OutboundTransferState {
     pub file_size: u64,
     pub preparing: bool,
     pub accepted: bool,
+    pub last_activity: Instant,
     pub cancel_token: CancellationToken,
+}
+
+impl Drop for OutboundTransferState {
+    fn drop(&mut self) {
+        self.peer_id.zeroize();
+        self.filename.zeroize();
+    }
 }
 
 pub(super) struct PendingInboundOffer {
@@ -64,6 +75,15 @@ pub(super) struct PendingInboundOffer {
     pub filename: String,
     pub file_size: u64,
     pub sha256_hex: String,
+    pub last_activity: Instant,
+}
+
+impl Drop for PendingInboundOffer {
+    fn drop(&mut self) {
+        self.peer_id.zeroize();
+        self.filename.zeroize();
+        self.sha256_hex.zeroize();
+    }
 }
 
 pub(super) struct ActiveInboundTransfer {
@@ -75,6 +95,15 @@ pub(super) struct ActiveInboundTransfer {
     pub save_path: PathBuf,
     pub temp_file: Option<EncryptedTransferTempFile>,
     pub last_reported_bytes: u64,
+    pub last_activity: Instant,
+}
+
+impl Drop for ActiveInboundTransfer {
+    fn drop(&mut self) {
+        self.peer_id.zeroize();
+        self.filename.zeroize();
+        self.expected_sha256_hex.zeroize();
+    }
 }
 
 fn spawn_file_response_async(
@@ -92,8 +121,12 @@ fn spawn_file_response_async(
         accepted,
         timestamp: current_unix_timestamp(),
     };
+    let cancel = active.cancel.clone();
     active.outbound_tasks.spawn(async move {
-        let _ = send_tcp_control_frame(peer_addr, &msg_key, &response).await;
+        tokio::select! {
+            _ = cancel.cancelled() => {},
+            _ = send_tcp_control_frame(peer_addr, &msg_key, &response) => {},
+        }
     });
 }
 
@@ -106,8 +139,12 @@ fn spawn_file_cancel_async(active: &mut ActiveSession, peer_addr: SocketAddr, tr
         sender_id: active.ephemeral_peer_id.clone(),
         timestamp: current_unix_timestamp(),
     };
+    let cancel = active.cancel.clone();
     active.outbound_tasks.spawn(async move {
-        let _ = send_tcp_control_frame(peer_addr, &msg_key, &cancel_msg).await;
+        tokio::select! {
+            _ = cancel.cancelled() => {},
+            _ = send_tcp_control_frame(peer_addr, &msg_key, &cancel_msg) => {},
+        }
     });
 }
 
@@ -193,6 +230,7 @@ impl Coordinator {
                 file_size: 0,
                 preparing: true,
                 accepted: false,
+                last_activity: Instant::now(),
                 cancel_token: cancel_token.clone(),
             },
         );
@@ -248,6 +286,7 @@ impl Coordinator {
             };
             tr.file_size = file_size;
             tr.preparing = false;
+            tr.last_activity = Instant::now();
 
             let Ok(msg_key) = active.keys.with_msg_key(|k| Zeroizing::new(*k)) else {
                 active.outbound_transfers.remove(transfer_id);
@@ -299,11 +338,19 @@ impl Coordinator {
                     filename: String::new(),
                     is_sending: false,
                     ok: false,
-                    message: "送信側によりすでに取り消されているため受信できません。".to_string(),
+                    message: "送信側により取り消されたか、応答期限を過ぎたため受信できません。"
+                        .to_string(),
                 });
             }
             return;
         };
+
+        let offer_peer_id = offer.peer_id.clone();
+        let offer_peer_addr = offer.peer_addr;
+        let offer_filename = offer.filename.clone();
+        let offer_file_size = offer.file_size;
+        let offer_sha256_hex = offer.sha256_hex.clone();
+        drop(offer);
 
         let mut accepted = false;
         let mut create_err: Option<String> = None;
@@ -319,14 +366,15 @@ impl Coordinator {
                         active.active_inbound_transfers.insert(
                             transfer_id.clone(),
                             ActiveInboundTransfer {
-                                peer_id: offer.peer_id.clone(),
-                                peer_addr: offer.peer_addr,
-                                filename: offer.filename.clone(),
-                                expected_size: offer.file_size,
-                                expected_sha256_hex: offer.sha256_hex.clone(),
+                                peer_id: offer_peer_id.clone(),
+                                peer_addr: offer_peer_addr,
+                                filename: offer_filename.clone(),
+                                expected_size: offer_file_size,
+                                expected_sha256_hex: offer_sha256_hex,
                                 save_path: dest_path,
                                 temp_file: Some(temp_file),
                                 last_reported_bytes: 0,
+                                last_activity: Instant::now(),
                             },
                         );
                         accepted = true;
@@ -344,13 +392,13 @@ impl Coordinator {
             emit_event(&self.event_tx, &self.wake_ui, AppEvent::ErrorNotice(msg));
         }
 
-        spawn_file_response_async(active, offer.peer_addr, transfer_id.clone(), accepted);
+        spawn_file_response_async(active, offer_peer_addr, transfer_id.clone(), accepted);
 
         if !accepted {
             self.emit(AppEvent::FileTransferFinished {
                 transfer_id,
-                peer_id: offer.peer_id,
-                filename: offer.filename,
+                peer_id: offer_peer_id,
+                filename: offer_filename,
                 is_sending: false,
                 ok: false,
                 message: "ファイルの受信を拒否しました。".to_string(),
@@ -358,11 +406,11 @@ impl Coordinator {
         } else {
             self.emit(AppEvent::FileTransferProgress {
                 transfer_id,
-                peer_id: offer.peer_id,
-                filename: offer.filename,
+                peer_id: offer_peer_id,
+                filename: offer_filename,
                 is_sending: false,
                 transferred_bytes: 0,
-                total_bytes: offer.file_size,
+                total_bytes: offer_file_size,
             });
         }
     }
@@ -372,14 +420,19 @@ impl Coordinator {
             return;
         };
         if let Some(tr) = active.outbound_transfers.remove(transfer_id) {
+            let peer_id = tr.peer_id.clone();
+            let peer_addr = tr.peer_addr;
+            let filename = tr.filename.clone();
+            let preparing = tr.preparing;
             tr.cancel_token.cancel();
-            if !tr.preparing {
-                spawn_file_cancel_async(active, tr.peer_addr, transfer_id.to_string());
+            drop(tr);
+            if !preparing {
+                spawn_file_cancel_async(active, peer_addr, transfer_id.to_string());
             }
             self.emit(AppEvent::FileTransferFinished {
                 transfer_id: transfer_id.to_string(),
-                peer_id: tr.peer_id,
-                filename: tr.filename,
+                peer_id,
+                filename,
                 is_sending: true,
                 ok: false,
                 message: "ファイル送信を中止しました。".to_string(),
@@ -456,6 +509,14 @@ impl Coordinator {
             return;
         }
 
+        // 既存マップに同一 transfer_id が存在する場合は上書き衝突を防止するため拒否
+        if active.pending_inbound_offers.contains_key(transfer_id)
+            || active.active_inbound_transfers.contains_key(transfer_id)
+            || active.outbound_transfers.contains_key(transfer_id)
+        {
+            return;
+        }
+
         let peer_addr = SocketAddr::new(peer.ip, peer.tcp_port);
 
         // 画面ロック中等、未承諾オファー上限、または同時受信上限超過時は自動拒否してUIモーダルを出さない
@@ -475,6 +536,7 @@ impl Coordinator {
                 filename: clean_filename.clone(),
                 file_size,
                 sha256_hex: clean_sha256.clone(),
+                last_activity: Instant::now(),
             },
         );
 
@@ -549,11 +611,14 @@ impl Coordinator {
         match kind {
             0 => {
                 if let Some(removed) = active.outbound_transfers.remove(transfer_id) {
+                    let peer_id = removed.peer_id.clone();
+                    let filename = removed.filename.clone();
                     removed.cancel_token.cancel();
+                    drop(removed);
                     self.emit(AppEvent::FileTransferFinished {
                         transfer_id: transfer_id.to_string(),
-                        peer_id: removed.peer_id,
-                        filename: removed.filename,
+                        peer_id,
+                        filename,
                         is_sending: true,
                         ok: false,
                         message: "相手側によりファイル転送が中止されました。".to_string(),
@@ -577,10 +642,13 @@ impl Coordinator {
             }
             _ => {
                 if let Some(removed) = active.pending_inbound_offers.remove(transfer_id) {
+                    let peer_id = removed.peer_id.clone();
+                    let filename = removed.filename.clone();
+                    drop(removed);
                     self.emit(AppEvent::FileTransferFinished {
                         transfer_id: transfer_id.to_string(),
-                        peer_id: removed.peer_id,
-                        filename: removed.filename,
+                        peer_id,
+                        filename,
                         is_sending: false,
                         ok: false,
                         message: "送信側によりファイル送信要求が取り消されました。".to_string(),
@@ -648,10 +716,13 @@ impl Coordinator {
         if !accepted {
             let removed = active.outbound_transfers.remove(transfer_id);
             if let Some(r) = removed {
+                let peer_id = r.peer_id.clone();
+                let filename = r.filename.clone();
+                drop(r);
                 self.emit(AppEvent::FileTransferFinished {
                     transfer_id: transfer_id.to_string(),
-                    peer_id: r.peer_id,
-                    filename: r.filename,
+                    peer_id,
+                    filename,
                     is_sending: true,
                     ok: false,
                     message: "相手がファイルの受信を拒否しました。".to_string(),
@@ -661,6 +732,7 @@ impl Coordinator {
         }
 
         tr.accepted = true;
+        tr.last_activity = Instant::now();
         let peer_id = tr.peer_id.clone();
         let peer_addr = tr.peer_addr;
         let filename = tr.filename.clone();
@@ -774,10 +846,13 @@ impl Coordinator {
         {
             let removed = active.active_inbound_transfers.remove(&transfer_id);
             if let Some(r) = removed {
+                let peer_id = r.peer_id.clone();
+                let filename = r.filename.clone();
+                drop(r);
                 self.emit(AppEvent::FileTransferFinished {
                     transfer_id,
-                    peer_id: r.peer_id,
-                    filename: r.filename,
+                    peer_id,
+                    filename,
                     is_sending: false,
                     ok: false,
                     message: "受信データが宣言サイズを超過したため中断しました。".to_string(),
@@ -790,14 +865,17 @@ impl Coordinator {
         {
             let removed = active.active_inbound_transfers.remove(&transfer_id);
             if let Some(r) = removed {
+                let peer_id = r.peer_id.clone();
+                let filename = r.filename.clone();
+                drop(r);
                 let msg = format!(
                     "ファイル受信中にエラーが発生しました。{}",
                     format_user_friendly_transfer_error(&err)
                 );
                 self.emit(AppEvent::FileTransferFinished {
                     transfer_id,
-                    peer_id: r.peer_id,
-                    filename: r.filename,
+                    peer_id,
+                    filename,
                     is_sending: false,
                     ok: false,
                     message: msg,
@@ -808,6 +886,7 @@ impl Coordinator {
 
         let cur = temp_file.total_plain_bytes();
         let total = tr.expected_size;
+        tr.last_activity = Instant::now();
         if cur >= total {
             let Some(temp_file_owned) = tr.temp_file.take() else {
                 return;
@@ -872,9 +951,10 @@ impl Coordinator {
         let Some(tr) = removed else {
             return;
         };
-        let peer_id = tr.peer_id;
-        let filename = tr.filename;
+        let peer_id = tr.peer_id.clone();
+        let filename = tr.filename.clone();
         let expected_size = tr.expected_size;
+        drop(tr);
         match result {
             Ok(()) => {
                 self.append_transfer_system_note(
@@ -952,10 +1032,13 @@ impl Coordinator {
             None
         };
         if let Some(tr) = removed {
+            let peer_id = tr.peer_id.clone();
+            let filename = tr.filename.clone();
+            drop(tr);
             self.emit(AppEvent::FileTransferFinished {
                 transfer_id: transfer_id.to_string(),
-                peer_id: tr.peer_id,
-                filename: tr.filename,
+                peer_id,
+                filename,
                 is_sending: true,
                 ok: false,
                 message,
@@ -976,16 +1059,20 @@ impl Coordinator {
         let Some(tr) = removed else {
             return;
         };
+        let peer_id = tr.peer_id.clone();
+        let filename = tr.filename.clone();
+        let file_size = tr.file_size;
+        drop(tr);
         match result {
             Ok(()) => {
                 self.append_transfer_system_note(
-                    &tr.peer_id,
-                    format!("[ファイル送信完了] {} ({} B)", tr.filename, tr.file_size),
+                    &peer_id,
+                    format!("[ファイル送信完了] {filename} ({file_size} B)"),
                 );
                 self.emit(AppEvent::FileTransferFinished {
                     transfer_id: transfer_id.to_string(),
-                    peer_id: tr.peer_id,
-                    filename: tr.filename,
+                    peer_id,
+                    filename,
                     is_sending: true,
                     ok: true,
                     message: "ファイル送信が完了しました。".to_string(),
@@ -994,13 +1081,116 @@ impl Coordinator {
             Err(reason) => {
                 self.emit(AppEvent::FileTransferFinished {
                     transfer_id: transfer_id.to_string(),
-                    peer_id: tr.peer_id,
-                    filename: tr.filename,
+                    peer_id,
+                    filename,
                     is_sending: true,
                     ok: false,
                     message: format!("ファイル送信に失敗しました。{reason}"),
                 });
             }
+        }
+    }
+
+    /// 応答待ち・無通信状態のファイル転送をタイムアウト回収する。
+    /// 送信ハッシュ計算中（`preparing`）と受信検証中（`temp_file.is_none()`）は除外する。
+    pub(super) fn sweep_timed_out_transfers(&mut self) {
+        let now = Instant::now();
+        let offer_ttl = self.options.file_offer_timeout;
+        let idle_ttl = self.options.file_transfer_idle_timeout;
+        let mut events = Vec::new();
+
+        if let Some(active) = &mut self.active {
+            // 1. 未承諾の受信オファー
+            let expired_offers: Vec<String> = active
+                .pending_inbound_offers
+                .iter()
+                .filter(|(_, o)| now.saturating_duration_since(o.last_activity) >= offer_ttl)
+                .map(|(tid, _)| tid.clone())
+                .collect();
+            for tid in expired_offers {
+                if let Some(o) = active.pending_inbound_offers.remove(&tid) {
+                    let peer_id = o.peer_id.clone();
+                    let peer_addr = o.peer_addr;
+                    let filename = o.filename.clone();
+                    drop(o);
+                    spawn_file_response_async(active, peer_addr, tid.clone(), false);
+                    events.push(AppEvent::FileTransferFinished {
+                        transfer_id: tid,
+                        peer_id,
+                        filename,
+                        is_sending: false,
+                        ok: false,
+                        message: "ファイル受信の応答期限を過ぎたため取り消されました。".to_string(),
+                    });
+                }
+            }
+
+            // 2. 送信中・応答待ちの送信転送（ハッシュ計算中は除外）
+            let expired_outbound: Vec<String> = active
+                .outbound_transfers
+                .iter()
+                .filter(|(_, tr)| {
+                    if tr.preparing {
+                        return false;
+                    }
+                    let limit = if tr.accepted { idle_ttl } else { offer_ttl };
+                    now.saturating_duration_since(tr.last_activity) >= limit
+                })
+                .map(|(tid, _)| tid.clone())
+                .collect();
+            for tid in expired_outbound {
+                if let Some(tr) = active.outbound_transfers.remove(&tid) {
+                    let peer_id = tr.peer_id.clone();
+                    let peer_addr = tr.peer_addr;
+                    let filename = tr.filename.clone();
+                    tr.cancel_token.cancel();
+                    drop(tr);
+                    spawn_file_cancel_async(active, peer_addr, tid.clone());
+                    events.push(AppEvent::FileTransferFinished {
+                        transfer_id: tid,
+                        peer_id,
+                        filename,
+                        is_sending: true,
+                        ok: false,
+                        message:
+                            "応答がないか通信が途絶えたためファイル送信をタイムアウト中止しました。"
+                                .to_string(),
+                    });
+                }
+            }
+
+            // 3. 進行中の受信転送（finalize_and_verify 実行中は除外）
+            let expired_inbound: Vec<String> = active
+                .active_inbound_transfers
+                .iter()
+                .filter(|(_, tr)| {
+                    tr.temp_file.is_some()
+                        && now.saturating_duration_since(tr.last_activity) >= idle_ttl
+                })
+                .map(|(tid, _)| tid.clone())
+                .collect();
+            for tid in expired_inbound {
+                if let Some(tr) = active.active_inbound_transfers.remove(&tid) {
+                    let peer_id = tr.peer_id.clone();
+                    let peer_addr = tr.peer_addr;
+                    let filename = tr.filename.clone();
+                    drop(tr);
+                    spawn_file_cancel_async(active, peer_addr, tid.clone());
+                    events.push(AppEvent::FileTransferFinished {
+                        transfer_id: tid,
+                        peer_id,
+                        filename,
+                        is_sending: false,
+                        ok: false,
+                        message: "通信が途絶えたためファイル受信をタイムアウト中止しました。"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+
+        for ev in events {
+            self.emit(ev);
         }
     }
 }

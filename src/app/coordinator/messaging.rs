@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -318,6 +318,7 @@ impl Coordinator {
             };
             let is_mentioned =
                 !early_deleted && contains_mention(&clean_body, &active.display_name);
+            let effective_reply_to = if early_deleted { None } else { reply_to };
             let mut chat_msg = InMemoryChatMessage::new(
                 message_id.to_string(),
                 sender_id.to_string(),
@@ -330,7 +331,7 @@ impl Coordinator {
                 timestamp,
                 DeliveryState::Received,
             )
-            .with_reply_to(reply_to);
+            .with_reply_to(effective_reply_to);
             if early_deleted {
                 chat_msg.is_deleted = true;
                 chat_msg.recalculate_approx_bytes();
@@ -415,10 +416,16 @@ impl Coordinator {
         if validate_identifier(message_id).is_err() || validate_identifier(receiver_id).is_err() {
             return;
         }
-        if let Some(active) = &self.active
-            && let Some(peer) = active.peers.get(receiver_id)
-            && normalize_ip(peer.ip) != normalize_ip(peer_ip)
-        {
+        let Some(active) = &self.active else {
+            return;
+        };
+        if receiver_id == active.ephemeral_peer_id {
+            return;
+        }
+        let Some(peer) = active.peers.get(receiver_id) else {
+            return;
+        };
+        if normalize_ip(peer.ip) != normalize_ip(peer_ip) {
             return;
         }
 
@@ -706,13 +713,15 @@ impl Coordinator {
                     })
                     .collect();
 
+                let target_peer_ids: HashSet<String> =
+                    targets.iter().map(|(pid, _)| pid.clone()).collect();
                 let msg = InMemoryChatMessage::new(
                     message_id.clone(),
                     active.ephemeral_peer_id.clone(),
                     active.display_name.clone(),
                     (*body).clone(),
                     now_unix,
-                    DeliveryState::new_broadcast(targets.len()),
+                    DeliveryState::new_broadcast_for(target_peer_ids),
                 )
                 .with_reply_to(reply_to.clone());
                 let (new_count, total_log_bytes) = {
@@ -879,18 +888,30 @@ impl Coordinator {
             (
                 ThreadKey::Broadcast,
                 DeliveryState::Broadcast {
+                    target_peers,
                     acked_peers,
                     failed_peers,
                     ..
                 },
             ) => {
                 let mut target_map: HashMap<String, SocketAddr> = HashMap::new();
-                for v in active.peers.list_views() {
-                    if !acked_peers.contains(&v.peer_id)
-                        && (v.is_online || failed_peers.contains(&v.peer_id))
-                        && let Some(p) = active.peers.get(&v.peer_id)
-                    {
-                        target_map.insert(p.peer_id.clone(), SocketAddr::new(p.ip, p.tcp_port));
+                if !target_peers.is_empty() {
+                    for pid in &target_peers {
+                        if !acked_peers.contains(pid)
+                            && let Some(p) = active.peers.get(pid)
+                            && (p.is_online || failed_peers.contains(pid))
+                        {
+                            target_map.insert(p.peer_id.clone(), SocketAddr::new(p.ip, p.tcp_port));
+                        }
+                    }
+                } else {
+                    for v in active.peers.list_views() {
+                        if !acked_peers.contains(&v.peer_id)
+                            && (v.is_online || failed_peers.contains(&v.peer_id))
+                            && let Some(p) = active.peers.get(&v.peer_id)
+                        {
+                            target_map.insert(p.peer_id.clone(), SocketAddr::new(p.ip, p.tcp_port));
+                        }
                     }
                 }
                 let targets: Vec<(String, SocketAddr)> = target_map.into_iter().collect();

@@ -10,6 +10,7 @@ static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPaths {
     base_dir: PathBuf,
+    cache_dir_name: String,
 }
 
 impl AppPaths {
@@ -19,11 +20,23 @@ impl AppPaths {
         let base_dir = exe_path.parent().map(Path::to_path_buf).ok_or_else(|| {
             StorageError::PathNotResolved("親ディレクトリが存在しません".to_string())
         })?;
-        Ok(Self { base_dir })
+        Ok(Self {
+            base_dir,
+            cache_dir_name: "cache".to_string(),
+        })
     }
 
     pub fn from_base_dir(base_dir: PathBuf) -> Self {
-        Self { base_dir }
+        Self {
+            base_dir,
+            cache_dir_name: "cache".to_string(),
+        }
+    }
+
+    /// `--multi` 多重起動時、通常起動の `cache` と独立した PID 別キャッシュディレクトリを使用する。
+    pub fn with_multi_instance_cache(mut self) -> Self {
+        self.cache_dir_name = format!("cache_pid_{}", std::process::id());
+        self
     }
 
     pub fn base_dir(&self) -> &Path {
@@ -35,7 +48,7 @@ impl AppPaths {
     }
 
     pub fn cache_dir(&self) -> PathBuf {
-        self.base_dir.join("cache")
+        self.base_dir.join(&self.cache_dir_name)
     }
 
     pub fn transfers_dir(&self) -> PathBuf {

@@ -3,7 +3,7 @@
 use windows_sys::Win32::Foundation::{HANDLE, HWND};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, ES_AUTOHSCROLL, ES_PASSWORD, MoveWindow, SW_HIDE,
     SW_SHOW, SetWindowTextW, ShowWindow, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_TRANSPARENT, WS_TABSTOP,
@@ -200,6 +200,9 @@ pub(crate) fn submit_unlock() {
 
     let prep = with_ui_and_state_mut(|handles, state| {
         if state.app_state != AppStateKind::Locked {
+            return None;
+        }
+        if unsafe { IsWindowEnabled(handles.lock_pass_edit) == 0 } {
             return None;
         }
         let password = read_window_text_zeroizing(handles.lock_pass_edit);

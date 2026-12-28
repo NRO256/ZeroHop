@@ -9,6 +9,23 @@ use crate::domain::model::{
 const MAX_SANITIZED_FILENAME_CHARS: usize = 200;
 pub const MAX_IDENTIFIER_BYTES: usize = 64;
 
+/// Unicode 双方向制御文字（BiDi なりすまし・拡張子偽装の原因となる制御文字）かを判定する。
+pub fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+    )
+}
+
+/// ファイル名・表示名・プレビューでなりすまし原因となる不可視フォーマット文字かを判定する。
+pub fn is_unsafe_invisible_format(ch: char) -> bool {
+    is_bidi_control(ch) || matches!(ch, '\u{200B}'..='\u{200D}' | '\u{FEFF}')
+}
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ValidationError {
     #[error("表示名を入力してください。")]
@@ -64,7 +81,10 @@ impl PasswordStrength {
 }
 
 pub fn validate_and_normalize_display_name(raw: &str) -> Result<String, ValidationError> {
-    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !c.is_control() && !is_unsafe_invisible_format(c))
+        .collect();
     let trimmed = cleaned.trim().to_string();
     let char_count = trimmed.chars().count();
     if char_count == 0 {
@@ -131,7 +151,7 @@ pub fn validate_chat_body(raw: &str) -> Result<String, ValidationError> {
     let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
     let normalized: String = unified
         .chars()
-        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .filter(|&c| (c == '\n' || c == '\t' || !c.is_control()) && !is_bidi_control(c))
         .collect();
 
     if normalized.trim().is_empty() {
@@ -175,7 +195,7 @@ pub fn sanitize_reply_preview(raw: &str) -> String {
         .filter_map(|ch| {
             if ch == '\r' || ch == '\n' || ch == '\t' {
                 Some(' ')
-            } else if ch.is_control() {
+            } else if ch.is_control() || is_unsafe_invisible_format(ch) {
                 None
             } else {
                 Some(ch)
@@ -252,10 +272,18 @@ pub fn validate_manual_peer_endpoint(
 ) -> Result<(IpAddr, u16), ValidationError> {
     validate_port(port)?;
     let trimmed = host.trim();
-    let ip: IpAddr = trimmed
+    let raw_ip: IpAddr = trimmed
         .parse()
         .map_err(|_| ValidationError::InvalidPeerAddress)?;
-    if ip.is_unspecified() || ip.is_multicast() {
+    let ip = match raw_ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        other => other,
+    };
+    let is_broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
+    if ip.is_unspecified() || ip.is_multicast() || is_broadcast {
         return Err(ValidationError::InvalidPeerAddress);
     }
     Ok((ip, port))
@@ -299,7 +327,7 @@ pub fn sanitize_filename(raw: &str) -> Result<String, ValidationError> {
 
     let mut sanitized = String::with_capacity(trimmed.len());
     for ch in trimmed.chars() {
-        if ch.is_control() {
+        if ch.is_control() || is_unsafe_invisible_format(ch) {
             continue;
         }
         if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
@@ -314,7 +342,7 @@ pub fn sanitize_filename(raw: &str) -> Result<String, ValidationError> {
         return Err(ValidationError::InvalidFilename);
     }
 
-    let stem = cleaned.split('.').next().unwrap_or("");
+    let stem = cleaned.split('.').next().unwrap_or("").trim_end();
     let mut final_name = if is_windows_reserved_device_name(stem) {
         format!("_{cleaned}")
     } else {

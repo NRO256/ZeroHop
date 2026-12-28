@@ -53,6 +53,7 @@ pub enum DeliveryState {
     DirectFailed,
     Broadcast {
         target_count: usize,
+        target_peers: HashSet<String>,
         acked_peers: HashSet<String>,
         failed_peers: Vec<String>,
     },
@@ -62,11 +63,15 @@ impl Zeroize for DeliveryState {
     fn zeroize(&mut self) {
         if let Self::Broadcast {
             target_count,
+            target_peers,
             acked_peers,
             failed_peers,
         } = self
         {
             target_count.zeroize();
+            for mut peer_id in target_peers.drain() {
+                peer_id.zeroize();
+            }
             for mut peer_id in acked_peers.drain() {
                 peer_id.zeroize();
             }
@@ -82,6 +87,17 @@ impl DeliveryState {
     pub fn new_broadcast(target_count: usize) -> Self {
         Self::Broadcast {
             target_count,
+            target_peers: HashSet::new(),
+            acked_peers: HashSet::new(),
+            failed_peers: Vec::new(),
+        }
+    }
+
+    pub fn new_broadcast_for(target_peers: HashSet<String>) -> Self {
+        let target_count = target_peers.len();
+        Self::Broadcast {
+            target_count,
+            target_peers,
             acked_peers: HashSet::new(),
             failed_peers: Vec::new(),
         }
@@ -94,10 +110,18 @@ impl DeliveryState {
                 true
             }
             Self::Broadcast {
+                target_count,
+                target_peers,
                 acked_peers,
                 failed_peers,
-                ..
             } => {
+                if !target_peers.is_empty() {
+                    if !target_peers.contains(receiver_id) {
+                        return false;
+                    }
+                } else if !acked_peers.contains(receiver_id) && acked_peers.len() >= *target_count {
+                    return false;
+                }
                 let inserted = acked_peers.insert(receiver_id.to_string());
                 let prev_len = failed_peers.len();
                 for id in failed_peers
@@ -120,6 +144,7 @@ impl DeliveryState {
                 true
             }
             Self::Broadcast {
+                target_peers,
                 acked_peers,
                 failed_peers,
                 ..
@@ -127,7 +152,10 @@ impl DeliveryState {
                 let Some(id) = peer_id else {
                     return false;
                 };
-                if acked_peers.contains(id) || failed_peers.iter().any(|existing| existing == id) {
+                if (!target_peers.is_empty() && !target_peers.contains(id))
+                    || acked_peers.contains(id)
+                    || failed_peers.iter().any(|existing| existing == id)
+                {
                     return false;
                 }
                 failed_peers.push(id.to_string());
@@ -140,13 +168,15 @@ impl DeliveryState {
     pub fn approx_extra_bytes(&self) -> usize {
         match self {
             Self::Broadcast {
+                target_peers,
                 acked_peers,
                 failed_peers,
                 ..
             } => {
+                let target_bytes: usize = target_peers.iter().map(|s| s.len() + 24).sum();
                 let ack_bytes: usize = acked_peers.iter().map(|s| s.len() + 24).sum();
                 let fail_bytes: usize = failed_peers.iter().map(|s| s.len() + 24).sum();
-                ack_bytes + fail_bytes
+                target_bytes + ack_bytes + fail_bytes
             }
             Self::Received | Self::DirectSending | Self::DirectDelivered | Self::DirectFailed => 0,
         }
@@ -162,6 +192,7 @@ impl DeliveryState {
                 target_count,
                 acked_peers,
                 failed_peers,
+                ..
             } => {
                 let acked = acked_peers.len();
                 if *target_count == 0 {

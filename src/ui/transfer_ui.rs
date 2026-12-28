@@ -1,5 +1,7 @@
 //! Phase 3 ファイル転送 UI 制御（送信フロー・中止要求・保留オファー順次処理）。
 
+use std::time::Instant;
+
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::SetWindowTextW;
@@ -12,7 +14,7 @@ use super::main_view::set_notice_text;
 use super::state_helpers::{
     ActiveUiTransfer, UiHandles, UiState, with_state, with_state_mut, with_ui_and_state_mut,
 };
-use super::to_wide;
+use super::{to_wide, try_auto_logout_if_due};
 
 const MAX_UI_ACTIVE_TRANSFERS: usize = 4;
 
@@ -108,13 +110,27 @@ pub(crate) fn start_send_file_flow(hwnd: HWND) {
     let selected = pick_open_file_dialog(hwnd);
     with_ui_and_state_mut(|handles, state| {
         state.modal_open = false;
-        if let Some(path) = selected {
-            let _ = state.cmd_tx.try_send(UiCommand::SendFile {
-                peer_id,
-                file_path: path,
-            });
-            set_notice_text(handles, state, "ファイル送信要求を送信しています...");
+        if let Some(path) = selected
+            && state.app_state == AppStateKind::LoggedIn
+        {
+            if state
+                .cmd_tx
+                .try_send(UiCommand::SendFile {
+                    peer_id,
+                    file_path: path,
+                })
+                .is_ok()
+            {
+                set_notice_text(handles, state, "ファイル送信要求を送信しています...");
+            } else {
+                set_notice_text(
+                    handles,
+                    state,
+                    "ファイル送信要求の送信に失敗しました。少し待ってから再度お試しください。",
+                );
+            }
         }
+        try_auto_logout_if_due(state, Instant::now());
     });
     process_pending_file_offers(hwnd);
 }
@@ -126,14 +142,25 @@ pub(crate) fn cancel_active_file_transfer() {
         }
         if let Some(tr) = select_target_transfer(state).cloned() {
             let verb = if tr.is_sending { "送信" } else { "受信" };
-            let _ = state.cmd_tx.try_send(UiCommand::CancelFileTransfer {
-                transfer_id: tr.transfer_id,
-            });
-            set_notice_text(
-                handles,
-                state,
-                &format!("ファイル{verb}の中止を要求しました: {}", tr.filename),
-            );
+            if state
+                .cmd_tx
+                .try_send(UiCommand::CancelFileTransfer {
+                    transfer_id: tr.transfer_id,
+                })
+                .is_ok()
+            {
+                set_notice_text(
+                    handles,
+                    state,
+                    &format!("ファイル{verb}の中止を要求しました: {}", tr.filename),
+                );
+            } else {
+                set_notice_text(
+                    handles,
+                    state,
+                    "ファイル転送の中止要求を送信できませんでした。少し待ってから再度お試しください。",
+                );
+            }
         } else {
             set_notice_text(handles, state, "現在進行中のファイル転送はありません。");
         }
@@ -173,12 +200,21 @@ pub(crate) fn process_pending_file_offers(hwnd: HWND) {
             state.modal_open = false;
             if state.app_state == AppStateKind::LoggedIn {
                 let accept_final = save_path.is_some();
-                let _ = state.cmd_tx.try_send(UiCommand::RespondFileOffer {
-                    transfer_id: offer.transfer_id,
-                    accept: accept_final,
-                    save_path,
-                });
-                if accept_final {
+                let sent = state
+                    .cmd_tx
+                    .try_send(UiCommand::RespondFileOffer {
+                        transfer_id: offer.transfer_id,
+                        accept: accept_final,
+                        save_path,
+                    })
+                    .is_ok();
+                if !sent {
+                    set_notice_text(
+                        handles,
+                        state,
+                        "ファイル受信応答の送信に失敗しました。少し待ってから再度お試しください。",
+                    );
+                } else if accept_final {
                     set_notice_text(
                         handles,
                         state,
@@ -186,6 +222,7 @@ pub(crate) fn process_pending_file_offers(hwnd: HWND) {
                     );
                 }
             }
+            try_auto_logout_if_due(state, Instant::now());
         });
     }
 }

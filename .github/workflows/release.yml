@@ -17,9 +17,22 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Check rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps
 
       - name: Run tests
         run: cargo test
@@ -35,10 +48,15 @@ jobs:
           Copy-Item README.md ZeroHop/
           Copy-Item README.txt ZeroHop/
           Copy-Item LICENSE ZeroHop/
-          Compress-Archive -Path ZeroHop -DestinationPath "ZeroHop-${{ github.ref_name }}-win-x64.zip"
+          $zipName = "ZeroHop-${{ github.ref_name }}-win-x64.zip"
+          Compress-Archive -Path ZeroHop -DestinationPath $zipName
+          $hash = (Get-FileHash -Path $zipName -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zipName" | Set-Content -Path SHA256SUMS.txt -Encoding ascii
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: ZeroHop-${{ github.ref_name }}-win-x64.zip
+          files: |
+            ZeroHop-${{ github.ref_name }}-win-x64.zip
+            SHA256SUMS.txt
           generate_release_notes: true

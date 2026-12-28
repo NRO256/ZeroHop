@@ -5,13 +5,18 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::HFONT;
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    DeleteObject, DrawTextW, EndPaint, FillRect, HFONT, PAINTSTRUCT, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
+};
 use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::{
     EM_SETLIMITTEXT, EM_SETSEL, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT,
     LVCOLUMNW, LVM_INSERTCOLUMNW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
     LVM_SETITEMCOUNT, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT,
-    LVS_SHOWSELALWAYS, LVS_SINGLESEL, SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW, WC_LISTVIEWW,
+    LVS_SHOWSELALWAYS, LVS_SINGLESEL, SB_GETPARTS, SB_GETTEXTLENGTHW, SB_GETTEXTW, SB_SETPARTS,
+    SB_SETTEXTW, STATUSCLASSNAMEW, WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
@@ -21,9 +26,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     BS_PUSHBUTTON, CreateWindowExW, DLGC_WANTMESSAGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
     ES_READONLY, ES_WANTRETURN, GWL_STYLE, GetClientRect, GetNextDlgTabItem, GetWindowLongPtrW,
     LB_RESETCONTENT, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, MSG, MoveWindow, PostMessageW, SW_HIDE,
-    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WM_CHAR, WM_COMMAND, WM_GETDLGCODE,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_SETFONT,
-    WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WM_CHAR, WM_COMMAND, WM_ERASEBKGND,
+    WM_GETDLGCODE, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_PAINT, WM_SETFONT, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 use zeroize::Zeroize;
@@ -31,8 +37,8 @@ use zeroize::Zeroize;
 use zerohop::app::state::AppStateKind;
 
 use super::super::a11y::focus_control;
-use super::super::state_helpers::{UiHandles, UiState, with_ui_and_state_mut};
-use super::super::theme::{apply_listview_explorer_theme, scale_dpi};
+use super::super::state_helpers::{UiHandles, UiState, with_ui_and_state, with_ui_and_state_mut};
+use super::super::theme::{apply_listview_explorer_theme, rgb, scale_dpi};
 use super::super::{
     ChildControlSpec, ControlClass, IDC_MAIN_CHAT_LIST, IDC_MAIN_FILE_BTN, IDC_MAIN_INPUT_EDIT,
     IDC_MAIN_INPUT_HINT, IDC_MAIN_NOTICE, IDC_MAIN_NOTICE_CLOSE_BTN, IDC_MAIN_PEER_LABEL,
@@ -42,6 +48,7 @@ use super::super::{
 
 const SUBCLASS_ID_CHAT_LIST: usize = 201;
 const SUBCLASS_ID_INPUT_EDIT: usize = 202;
+const SUBCLASS_ID_STATUSBAR: usize = 203;
 
 static INPUT_IME_COMPOSING: AtomicBool = AtomicBool::new(false);
 
@@ -255,6 +262,147 @@ unsafe extern "system" fn input_edit_subclass_proc(
     res.unwrap_or(0)
 }
 
+unsafe extern "system" fn status_bar_dark_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+        match msg {
+            WM_ERASEBKGND => {
+                let use_dark =
+                    with_ui_and_state(|_, state| state.dark_mode && !state.high_contrast)
+                        .unwrap_or(false);
+                if use_dark {
+                    return 1;
+                }
+            }
+            WM_PAINT => {
+                // RefCell 借用外で GDI 描画を行うためスナップショットのみ取得
+                let snap = with_ui_and_state(|handles, state| {
+                    (state.dark_mode && !state.high_contrast).then_some((
+                        handles.theme.palette.bg_color,
+                        handles.theme.palette.text_color,
+                        handles.theme.ui_font,
+                        state.dpi,
+                    ))
+                })
+                .flatten();
+                let Some((bg_color, text_color, ui_font, dpi)) = snap else {
+                    return DefSubclassProc(hwnd, msg, wparam, lparam);
+                };
+
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &raw mut ps);
+                if !hdc.is_null() {
+                    let mut rc: RECT = std::mem::zeroed();
+                    if GetClientRect(hwnd, &raw mut rc) != 0 {
+                        let bg_brush = CreateSolidBrush(bg_color);
+                        let sep_brush = CreateSolidBrush(rgb(64, 64, 68));
+                        if !bg_brush.is_null() {
+                            FillRect(hdc, &raw const rc, bg_brush);
+                            DeleteObject(bg_brush);
+                        }
+                        if !sep_brush.is_null() {
+                            let top_border = RECT {
+                                left: rc.left,
+                                top: rc.top,
+                                right: rc.right,
+                                bottom: (rc.top + 1).min(rc.bottom),
+                            };
+                            FillRect(hdc, &raw const top_border, sep_brush);
+                        }
+
+                        let mut parts = [0i32; 8];
+                        let raw_parts = SendMessageW(
+                            hwnd,
+                            SB_GETPARTS,
+                            parts.len(),
+                            parts.as_mut_ptr() as LPARAM,
+                        );
+                        let part_count = usize::try_from(raw_parts).unwrap_or(0).min(parts.len());
+
+                        let old_font = if !ui_font.is_null() {
+                            SelectObject(hdc, ui_font)
+                        } else {
+                            null_mut()
+                        };
+                        let old_bk = SetBkMode(hdc, TRANSPARENT as i32);
+                        let old_fg = SetTextColor(hdc, text_color);
+                        let pad_x = scale_dpi(6, dpi);
+                        let mut left = rc.left;
+
+                        for (idx, &right_raw) in parts.iter().take(part_count).enumerate() {
+                            let right = if right_raw < 0 || right_raw > rc.right {
+                                rc.right
+                            } else {
+                                right_raw
+                            };
+                            if idx > 0 && !sep_brush.is_null() {
+                                let div_rc = RECT {
+                                    left,
+                                    top: (rc.top + 3).min(rc.bottom),
+                                    right: (left + 1).min(rc.right),
+                                    bottom: (rc.bottom - 3).max(rc.top),
+                                };
+                                FillRect(hdc, &raw const div_rc, sep_brush);
+                            }
+                            let len =
+                                (SendMessageW(hwnd, SB_GETTEXTLENGTHW, idx, 0) & 0xFFFF) as usize;
+                            if len > 0 {
+                                let mut buf = vec![0u16; len + 2];
+                                let copied = (SendMessageW(
+                                    hwnd,
+                                    SB_GETTEXTW,
+                                    idx,
+                                    buf.as_mut_ptr() as LPARAM,
+                                ) & 0xFFFF) as i32;
+                                if copied > 0 {
+                                    let mut text_rc = RECT {
+                                        left: left + pad_x,
+                                        top: rc.top + 1,
+                                        right: (right - pad_x).max(left + pad_x),
+                                        bottom: rc.bottom,
+                                    };
+                                    DrawTextW(
+                                        hdc,
+                                        buf.as_ptr(),
+                                        copied,
+                                        &raw mut text_rc,
+                                        DT_LEFT
+                                            | DT_VCENTER
+                                            | DT_SINGLELINE
+                                            | DT_NOPREFIX
+                                            | DT_END_ELLIPSIS,
+                                    );
+                                }
+                            }
+                            left = right;
+                        }
+
+                        SetTextColor(hdc, old_fg);
+                        SetBkMode(hdc, old_bk);
+                        if !old_font.is_null() {
+                            SelectObject(hdc, old_font);
+                        }
+                        if !sep_brush.is_null() {
+                            DeleteObject(sep_brush);
+                        }
+                    }
+                    EndPaint(hwnd, &raw const ps);
+                }
+                return 0;
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }));
+    res.unwrap_or(0)
+}
+
 pub(crate) fn create_main_controls(
     hwnd_parent: HWND,
     hinst: HANDLE,
@@ -437,6 +585,14 @@ pub(crate) fn create_main_controls(
         IDC_MAIN_STATUSBAR,
         ui_font,
     ));
+    unsafe {
+        let _ = SetWindowSubclass(
+            statusbar,
+            Some(status_bar_dark_subclass_proc),
+            SUBCLASS_ID_STATUSBAR,
+            0,
+        );
+    }
 
     MainControlHandles {
         peer_label,
@@ -469,6 +625,13 @@ pub(crate) fn remove_main_subclasses(handles: &UiHandles) {
                 handles.main_input_edit,
                 Some(input_edit_subclass_proc),
                 SUBCLASS_ID_INPUT_EDIT,
+            );
+        }
+        if !handles.main_statusbar.is_null() {
+            let _ = RemoveWindowSubclass(
+                handles.main_statusbar,
+                Some(status_bar_dark_subclass_proc),
+                SUBCLASS_ID_STATUSBAR,
             );
         }
     }

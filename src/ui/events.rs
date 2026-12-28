@@ -344,7 +344,7 @@ fn handle_screen_locked(hwnd: HWND) {
     }
 }
 
-fn handle_screen_unlock_result(hwnd: HWND, ok: bool) {
+fn handle_screen_unlock_result(hwnd: HWND, ok: bool, retry_after_secs: Option<u64>) {
     if ok {
         let post = with_ui_and_state_mut(|handles, state| {
             state.app_state = AppStateKind::LoggedIn;
@@ -380,9 +380,14 @@ fn handle_screen_unlock_result(hwnd: HWND, ok: bool) {
             if state.app_state != AppStateKind::Locked {
                 return None;
             }
-            let msg = to_wide(
-                "パスワードが一致しません。再入力するか「ログアウトして全消去」を選択してください。",
-            );
+            let msg_text = match retry_after_secs {
+                Some(sec) => format!(
+                    "連続で失敗しました。{sec} 秒後に再入力するか「ログアウトして全消去」を選択してください。"
+                ),
+                None => "パスワードが一致しません。再入力するか「ログアウトして全消去」を選択してください。"
+                    .to_string(),
+            };
+            let msg = to_wide(&msg_text);
             unsafe {
                 EnableWindow(handles.lock_pass_edit, 1);
                 EnableWindow(handles.lock_unlock_btn, 1);
@@ -682,7 +687,10 @@ pub(crate) fn drain_app_events(hwnd: HWND) {
                 is_mentioned,
             } => handle_incoming_message_received(hwnd, thread, sender_name, preview, is_mentioned),
             AppEvent::ScreenLocked => handle_screen_locked(hwnd),
-            AppEvent::ScreenUnlockResult { ok } => handle_screen_unlock_result(hwnd, ok),
+            AppEvent::ScreenUnlockResult {
+                ok,
+                retry_after_secs,
+            } => handle_screen_unlock_result(hwnd, ok, retry_after_secs),
             AppEvent::ThreadUpdated {
                 thread,
                 total_log_bytes,

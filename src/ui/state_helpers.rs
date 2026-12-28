@@ -250,7 +250,12 @@ impl UiState {
             tr.filename.zeroize();
         }
         self.active_transfers.clear();
-        self.pending_file_offers.clear();
+        for mut offer in self.pending_file_offers.drain(..) {
+            offer.transfer_id.zeroize();
+            offer.peer_name.zeroize();
+            offer.filename.zeroize();
+            offer.sha256_hex.zeroize();
+        }
         self.locked_at = None;
         self.auto_logout_sent = false;
         self.logout_initiated_while_locked = false;

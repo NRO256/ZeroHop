@@ -3,7 +3,8 @@ use std::collections::{HashMap, VecDeque};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::domain::model::{
-    DELETED_MESSAGE_PLACEHOLDER, InMemoryChatMessage, MAX_MESSAGES_PER_THREAD, ThreadKey,
+    DELETED_MESSAGE_PLACEHOLDER, DeliveryState, InMemoryChatMessage, MAX_MESSAGES_PER_THREAD,
+    ThreadKey,
 };
 use crate::domain::validation::{ValidationError, validate_received_chat_body};
 
@@ -306,6 +307,7 @@ impl SessionLog {
             }
             stored.message.body.zeroize();
             stored.message.body = DELETED_MESSAGE_PLACEHOLDER.to_string();
+            stored.message.reply_to = None;
             stored.message.is_deleted = true;
             stored.message.recalculate_approx_bytes()
         };
@@ -369,6 +371,55 @@ impl SessionLog {
         if from_peer_id == to_peer_id {
             return 0;
         }
+        // Broadcast スレッド内の送信対象・到達・失敗集合に含まれる仮 ID も正式 ID へ移行する
+        let mut bc_delta: isize = 0;
+        if let Some(bc_queue) = self.threads.get_mut(&ThreadKey::Broadcast) {
+            for stored in bc_queue.iter_mut() {
+                if let DeliveryState::Broadcast {
+                    target_count,
+                    target_peers,
+                    acked_peers,
+                    failed_peers,
+                } = &mut stored.message.delivery
+                {
+                    let mut changed = false;
+                    if target_peers.remove(from_peer_id) {
+                        target_peers.insert(to_peer_id.to_string());
+                        *target_count = target_peers.len();
+                        changed = true;
+                    }
+                    if acked_peers.remove(from_peer_id) {
+                        acked_peers.insert(to_peer_id.to_string());
+                        changed = true;
+                    }
+                    let mut had_failed = false;
+                    for id in failed_peers
+                        .iter_mut()
+                        .filter(|id| id.as_str() == from_peer_id)
+                    {
+                        id.zeroize();
+                        had_failed = true;
+                    }
+                    if had_failed {
+                        failed_peers.retain(|id| !id.is_empty());
+                        if !acked_peers.contains(to_peer_id)
+                            && !failed_peers.iter().any(|id| id == to_peer_id)
+                        {
+                            failed_peers.push(to_peer_id.to_string());
+                        }
+                        changed = true;
+                    }
+                    if changed {
+                        bc_delta =
+                            bc_delta.saturating_add(stored.message.recalculate_approx_bytes());
+                    }
+                }
+            }
+        }
+        if bc_delta != 0 {
+            self.apply_byte_delta(bc_delta);
+        }
+
         let from_key = ThreadKey::Peer(from_peer_id.to_string());
         let Some(mut from_queue) = self.threads.remove(&from_key) else {
             return 0;

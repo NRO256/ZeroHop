@@ -467,7 +467,14 @@ pub fn decode_tcp_file_chunk_body(
     }
     let chunk_header: FileChunkHeader = serde_json::from_slice(&plaintext[2..2 + header_len])
         .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
-    let raw_bytes = Zeroizing::new(plaintext[2 + header_len..].to_vec());
+    let raw_slice = &plaintext[2 + header_len..];
+    if raw_slice.len() > MAX_FILE_CHUNK_RAW_BYTES {
+        return Err(ProtocolError::FrameTooLarge {
+            actual: raw_slice.len(),
+            max: MAX_FILE_CHUNK_RAW_BYTES,
+        });
+    }
+    let raw_bytes = Zeroizing::new(raw_slice.to_vec());
     Ok((chunk_header, raw_bytes))
 }
 

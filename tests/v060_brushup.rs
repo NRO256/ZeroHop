@@ -144,7 +144,7 @@ async fn locked_state_blocks_refresh_network_and_unlock_restores_it() {
         .await
         .unwrap();
     wait_for_event(&rx, Duration::from_secs(5), |e| {
-        matches!(e, AppEvent::ScreenUnlockResult { ok: true })
+        matches!(e, AppEvent::ScreenUnlockResult { ok: true, .. })
     })
     .await;
 
@@ -229,7 +229,7 @@ async fn locked_state_auto_rejects_file_offer_and_completes_inflight_transfer() 
         .await
         .unwrap();
     wait_for_event(&rx_b, Duration::from_secs(5), |e| {
-        matches!(e, AppEvent::ScreenUnlockResult { ok: true })
+        matches!(e, AppEvent::ScreenUnlockResult { ok: true, .. })
     })
     .await;
 
@@ -346,7 +346,7 @@ async fn locked_state_sweeps_timed_out_peer_and_retains_consistency_after_unlock
         .await
         .unwrap();
     wait_for_event(&rx, Duration::from_secs(5), |e| {
-        matches!(e, AppEvent::ScreenUnlockResult { ok: true })
+        matches!(e, AppEvent::ScreenUnlockResult { ok: true, .. })
     })
     .await;
 

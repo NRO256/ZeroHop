@@ -167,7 +167,7 @@ async fn screen_lock_retains_inbound_verifies_password_searches_and_allows_direc
         .await
         .unwrap();
     wait_for_event(&rx_a, Duration::from_secs(5), |ev| {
-        matches!(ev, AppEvent::ScreenUnlockResult { ok: false })
+        matches!(ev, AppEvent::ScreenUnlockResult { ok: false, .. })
     })
     .await;
 
@@ -180,7 +180,7 @@ async fn screen_lock_retains_inbound_verifies_password_searches_and_allows_direc
         .await
         .unwrap();
     wait_for_event(&rx_a, Duration::from_secs(5), |ev| {
-        matches!(ev, AppEvent::ScreenUnlockResult { ok: true })
+        matches!(ev, AppEvent::ScreenUnlockResult { ok: true, .. })
     })
     .await;
 

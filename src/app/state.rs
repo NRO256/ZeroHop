@@ -200,6 +200,7 @@ pub enum AppEvent {
     ScreenLocked,
     ScreenUnlockResult {
         ok: bool,
+        retry_after_secs: Option<u64>,
     },
     DeliveryUpdated {
         thread: ThreadKey,

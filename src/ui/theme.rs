@@ -20,10 +20,11 @@ use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::{
     LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, SetWindowTheme,
 };
+use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetCursorPos, GetSystemMetrics, GetWindowRect, HICON, ICON_BIG, ICON_SMALL,
-    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, SM_CXICON, SM_CXSMICON,
-    SM_CYICON, SM_CYSMICON, SPI_GETHIGHCONTRAST, SendMessageW, SystemParametersInfoW, WM_SETICON,
+    DestroyIcon, GetCursorPos, GetWindowRect, HICON, ICON_BIG, ICON_SMALL, IDI_APPLICATION,
+    IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON,
+    SM_CYSMICON, SPI_GETHIGHCONTRAST, SendMessageW, SystemParametersInfoW, WM_SETICON,
 };
 
 use super::to_wide;
@@ -229,14 +230,15 @@ pub(crate) fn create_mono_font(dpi: u32) -> HFONT {
     )
 }
 
-pub(crate) fn extract_app_icons() -> (HICON, HICON, bool) {
+pub(crate) fn extract_app_icons_for_dpi(dpi: u32) -> (HICON, HICON, bool) {
+    let safe_dpi = dpi.max(96);
     unsafe {
         let hinst = GetModuleHandleW(null());
         let icon_res_id = std::ptr::without_provenance::<u16>(1);
-        let big_w = GetSystemMetrics(SM_CXICON).max(32);
-        let big_h = GetSystemMetrics(SM_CYICON).max(32);
-        let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
-        let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
+        let big_w = GetSystemMetricsForDpi(SM_CXICON, safe_dpi).max(32);
+        let big_h = GetSystemMetricsForDpi(SM_CYICON, safe_dpi).max(32);
+        let sm_w = GetSystemMetricsForDpi(SM_CXSMICON, safe_dpi).max(16);
+        let sm_h = GetSystemMetricsForDpi(SM_CYSMICON, safe_dpi).max(16);
         let large = LoadImageW(
             hinst,
             icon_res_id,
@@ -277,7 +279,7 @@ pub(crate) struct ThemeResources {
 
 impl ThemeResources {
     pub fn new(dpi: u32, dark_mode: bool) -> Self {
-        let (icon_large, icon_small, icons_owned) = extract_app_icons();
+        let (icon_large, icon_small, icons_owned) = extract_app_icons_for_dpi(dpi);
         let palette = ThemePalette::for_mode(dark_mode);
         Self {
             ui_font: create_ui_font(dpi),
@@ -359,6 +361,32 @@ impl ThemeResources {
                     ICON_SMALL as usize,
                     self.icon_small as LPARAM,
                 );
+            }
+        }
+    }
+
+    /// DPI 変更時に新しい大/小アイコンを再取得し、WM_SETICON で差し替えてから旧アイコンを安全破棄する。
+    pub fn rebuild_icons_for_dpi(&mut self, hwnd: HWND, dpi: u32) {
+        let (new_large, new_small, new_owned) = extract_app_icons_for_dpi(dpi);
+        let old_large = self.icon_large;
+        let old_small = self.icon_small;
+        let old_owned = self.icons_owned;
+        self.icon_large = new_large;
+        self.icon_small = new_small;
+        self.icons_owned = new_owned;
+        self.apply_icons_to_window(hwnd);
+        if old_owned {
+            unsafe {
+                if !old_large.is_null() && old_large != new_large && old_large != new_small {
+                    DestroyIcon(old_large);
+                }
+                if !old_small.is_null()
+                    && old_small != old_large
+                    && old_small != new_large
+                    && old_small != new_small
+                {
+                    DestroyIcon(old_small);
+                }
             }
         }
     }

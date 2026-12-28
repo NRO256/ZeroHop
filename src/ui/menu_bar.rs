@@ -88,7 +88,7 @@ pub(crate) fn create_main_menu_bar() -> MenuHandles {
         );
         append_str(edit, IDM_CLEAR_ALL, "全会話メモリをクリア(&A)");
         append_sep(edit);
-        append_str(edit, IDM_TOGGLE_SOUND, "効果音・通知音を有効にする(&S)");
+        append_str(edit, IDM_TOGGLE_SOUND, "効果音・通知音を有効にする(&U)");
         append_popup(bar, edit, "編集・表示(&E)");
 
         // ツール(&T)

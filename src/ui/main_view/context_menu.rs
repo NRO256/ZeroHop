@@ -1,13 +1,16 @@
 //! 会話一覧・接続先一覧コンテキストメニューおよびメンション候補メニュー。
 
 use std::ptr::null;
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-use windows_sys::Win32::UI::Controls::{EM_REPLACESEL, LVIR_BOUNDS, LVM_GETITEMRECT};
+use windows_sys::Win32::UI::Controls::{
+    EM_REPLACESEL, LVIR_BOUNDS, LVM_ENSUREVISIBLE, LVM_GETITEMRECT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetWindowRect, HMENU, LB_GETCURSEL, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, SendMessageW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetClientRect, GetWindowRect, HMENU, LB_GETCURSEL,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, SendMessageW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
     TrackPopupMenu,
 };
 use zeroize::Zeroizing;
@@ -20,7 +23,7 @@ use super::super::a11y::{focus_control, get_selected_listview_index};
 use super::super::dialogs::{confirm_delete_message, copy_text_to_clipboard};
 use super::super::state_helpers::{with_state_mut, with_ui_and_state_mut};
 use super::super::transfer_ui::process_pending_file_offers;
-use super::super::{is_message_retryable, to_wide};
+use super::super::{is_message_retryable, to_wide, try_auto_logout_if_due};
 use super::{
     open_selected_message_detail, retry_selected_message, set_notice_text, sync_reply_bar,
 };
@@ -59,6 +62,7 @@ fn run_popup_menu(
     };
     with_state_mut(|state| {
         state.modal_open = false;
+        try_auto_logout_if_due(state, Instant::now());
     });
     Some(selected)
 }
@@ -131,13 +135,26 @@ pub(crate) fn show_chat_list_context_menu(hwnd_parent: HWND, lparam: LPARAM) {
     let mut x = (lparam & 0xFFFF) as i16 as i32;
     let mut y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
     if x == -1 && y == -1 {
+        unsafe {
+            SendMessageW(hwnd_lv, LVM_ENSUREVISIBLE, row, 0);
+        }
         let mut rc: RECT = unsafe { std::mem::zeroed() };
         rc.left = LVIR_BOUNDS as i32;
         let ok = unsafe { SendMessageW(hwnd_lv, LVM_GETITEMRECT, row, &raw mut rc as LPARAM) };
         if ok != 0 {
-            let mut pt = POINT {
-                x: rc.left + 24,
-                y: rc.bottom,
+            let mut cr: RECT = unsafe { std::mem::zeroed() };
+            let has_cr = unsafe { GetClientRect(hwnd_lv, &raw mut cr) } != 0;
+            let raw_x = rc.left + 24;
+            let raw_y = rc.bottom;
+            let mut pt = if has_cr {
+                let max_x = cr.right.saturating_sub(1).max(cr.left);
+                let max_y = cr.bottom.saturating_sub(1).max(cr.top);
+                POINT {
+                    x: raw_x.clamp(cr.left, max_x),
+                    y: raw_y.clamp(cr.top, max_y),
+                }
+            } else {
+                POINT { x: raw_x, y: raw_y }
             };
             unsafe {
                 ClientToScreen(hwnd_lv, &raw mut pt);
@@ -258,12 +275,24 @@ pub(crate) fn show_chat_list_context_menu(hwnd_parent: HWND, lparam: LPARAM) {
             with_ui_and_state_mut(|handles, state| {
                 state.modal_open = false;
                 if confirmed && state.app_state == AppStateKind::LoggedIn {
-                    let _ = state.cmd_tx.try_send(UiCommand::DeleteMessage {
-                        thread,
-                        message_id: msg_id,
-                    });
-                    set_notice_text(handles, state, "メッセージを削除しました。");
+                    if state
+                        .cmd_tx
+                        .try_send(UiCommand::DeleteMessage {
+                            thread,
+                            message_id: msg_id,
+                        })
+                        .is_ok()
+                    {
+                        set_notice_text(handles, state, "メッセージを削除しました。");
+                    } else {
+                        set_notice_text(
+                            handles,
+                            state,
+                            "メッセージ削除要求の送信に失敗しました。少し待ってから再度お試しください。",
+                        );
+                    }
                 }
+                try_auto_logout_if_due(state, Instant::now());
             });
             focus_control(hwnd_lv);
             process_pending_file_offers(hwnd_parent);

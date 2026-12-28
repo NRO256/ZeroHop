@@ -28,7 +28,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, FillRect, GetMonitorInfoW, GetSysColor, GetSysColorBrush, HDC, HFONT,
-    InvalidateRect, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect, ScreenToClient,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect,
+    MonitorFromWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, ScreenToClient,
     SetBkColor, SetTextColor,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -42,17 +43,17 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, GetClientRect, GetCursorPos,
-    GetMessageW, GetNextDlgTabItem, GetWindowPlacement, HTCLIENT, IDC_ARROW, IDC_SIZEWE,
-    IsDialogMessageW, KillTimer, LBN_SELCHANGE, LoadCursorW, MB_ICONERROR, MB_OK, MINMAXINFO, MSG,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOW, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor,
-    SetMenu, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WINDOWPLACEMENT,
-    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NOTIFY, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED,
-    WM_TIMER, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT,
-    WS_OVERLAPPEDWINDOW,
+    GetMessageW, GetNextDlgTabItem, GetWindowPlacement, GetWindowRect, HTCLIENT, IDC_ARROW,
+    IDC_SIZEWE, IsDialogMessageW, KillTimer, LBN_SELCHANGE, LoadCursorW, MB_ICONERROR, MB_OK,
+    MINMAXINFO, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOW,
+    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetCursor, SetMenu, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
+    WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_SETCURSOR, WM_SETFONT,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
+    WPF_RESTORETOMAXIMIZED, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -141,7 +142,7 @@ pub(crate) fn should_auto_logout_on_lock(
     now.saturating_duration_since(since) >= threshold
 }
 
-fn try_auto_logout_if_due(state: &mut UiState, now: Instant) {
+pub(crate) fn try_auto_logout_if_due(state: &mut UiState, now: Instant) {
     if should_auto_logout_on_lock(
         state.app_state,
         state.locked_at,
@@ -457,9 +458,18 @@ fn handle_options_modal(hwnd: HWND) {
                 || new_cfg.preferred_nic_ip != state.config.preferred_nic_ip;
             state.config = new_cfg.clone();
             sync_option_menu_checks(handles.hmenu_main, &state.config);
-            let _ = state.cmd_tx.try_send(UiCommand::UpdateConfig(new_cfg));
+            let sent = state
+                .cmd_tx
+                .try_send(UiCommand::UpdateConfig(new_cfg))
+                .is_ok();
             if state.app_state == AppStateKind::LoggedIn {
-                if port_or_nic_changed {
+                if !sent {
+                    set_notice_text(
+                        handles,
+                        state,
+                        "設定の保存要求を送信できませんでした。少し待ってから再度お試しください。",
+                    );
+                } else if port_or_nic_changed {
                     set_notice_text(
                         handles,
                         state,
@@ -470,7 +480,14 @@ fn handle_options_modal(hwnd: HWND) {
                 }
                 Some(handles.main_input_edit)
             } else {
-                set_login_status_message(handles, "オプション設定を更新しました。");
+                if sent {
+                    set_login_status_message(handles, "オプション設定を更新しました。");
+                } else {
+                    set_login_status_message(
+                        handles,
+                        "設定の保存要求を送信できませんでした。再度お試しください。",
+                    );
+                }
                 Some(handles.login_name_edit)
             }
         },
@@ -719,6 +736,7 @@ fn handle_exit_request(hwnd: HWND) {
 fn apply_dpi_change(hwnd: HWND, new_dpi: u32, suggested: &RECT) {
     with_ui_and_state_mut(|handles, state| {
         state.dpi = new_dpi;
+        handles.theme.rebuild_icons_for_dpi(hwnd, new_dpi);
         let old_fonts = handles.theme.rebuild_fonts_for_dpi(new_dpi);
         unsafe {
             SendMessageW(
@@ -1096,6 +1114,9 @@ fn clear_window_text_if_nonempty(hwnd: HWND) {
 }
 
 fn open_external_url(hwnd: HWND, url: &str, err_title: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
     if with_state(|s| s.modal_open).unwrap_or(true) {
         return;
     }
@@ -1112,6 +1133,17 @@ fn open_external_url(hwnd: HWND, url: &str, err_title: &str) {
         )
     };
     if (ret as isize) <= 32 {
+        let entered = with_state_mut(|s| {
+            if s.modal_open {
+                return false;
+            }
+            s.modal_open = true;
+            true
+        })
+        .unwrap_or(false);
+        if !entered {
+            return;
+        }
         let title_w = to_wide(err_title);
         let msg_w = to_wide(&format!(
             "ブラウザで URL を開けませんでした (コード: {})。\n{url}",
@@ -1120,6 +1152,11 @@ fn open_external_url(hwnd: HWND, url: &str, err_title: &str) {
         unsafe {
             MessageBoxW(hwnd, msg_w.as_ptr(), title_w.as_ptr(), MB_OK | MB_ICONERROR);
         }
+        with_state_mut(|s| {
+            s.modal_open = false;
+            try_auto_logout_if_due(s, Instant::now());
+        });
+        process_pending_file_offers(hwnd);
     }
 }
 
@@ -1236,20 +1273,40 @@ fn handle_wm_command(hwnd: HWND, wparam: WPARAM) -> Option<LRESULT> {
             with_ui_and_state_mut(|handles, state| {
                 if state.app_state == AppStateKind::LoggedIn && !state.modal_open {
                     let thread = state.active_thread.clone();
-                    let _ = state.cmd_tx.try_send(UiCommand::ClearSessionChat {
-                        thread: Some(thread),
-                    });
-                    set_notice_text(handles, state, "現在表示中の会話ログを消去しました。");
+                    if state
+                        .cmd_tx
+                        .try_send(UiCommand::ClearSessionChat {
+                            thread: Some(thread),
+                        })
+                        .is_ok()
+                    {
+                        set_notice_text(handles, state, "現在表示中の会話ログを消去しました。");
+                    } else {
+                        set_notice_text(
+                            handles,
+                            state,
+                            "会話ログの消去要求を送信できませんでした。少し待ってから再度お試しください。",
+                        );
+                    }
                 }
             });
         }
         IDM_CLEAR_ALL => {
             with_ui_and_state_mut(|handles, state| {
                 if state.app_state == AppStateKind::LoggedIn && !state.modal_open {
-                    let _ = state
+                    if state
                         .cmd_tx
-                        .try_send(UiCommand::ClearSessionChat { thread: None });
-                    set_notice_text(handles, state, "全スレッドの会話ログを消去しました。");
+                        .try_send(UiCommand::ClearSessionChat { thread: None })
+                        .is_ok()
+                    {
+                        set_notice_text(handles, state, "全スレッドの会話ログを消去しました。");
+                    } else {
+                        set_notice_text(
+                            handles,
+                            state,
+                            "全会話ログの消去要求を送信できませんでした。少し待ってから再度お試しください。",
+                        );
+                    }
                 }
             });
         }
@@ -1387,6 +1444,85 @@ fn is_window_placement_maximized(show_cmd: u32, flags: u32) -> bool {
         || (show_cmd == SW_SHOWMINIMIZED as u32 && (flags & WPF_RESTORETOMAXIMIZED) != 0)
 }
 
+/// `GetWindowPlacement.rcNormalPosition`（ワークスペース座標）へ
+/// 上・左タスクバー由来のオフセット `(rcWork - rcMonitor)` を加算してスクリーン座標へ変換する。
+pub(crate) fn workspace_rect_to_screen_rect(
+    rc_normal: RECT,
+    rc_work: RECT,
+    rc_monitor: RECT,
+) -> RECT {
+    let dx = rc_work.left - rc_monitor.left;
+    let dy = rc_work.top - rc_monitor.top;
+    RECT {
+        left: rc_normal.left.saturating_add(dx),
+        top: rc_normal.top.saturating_add(dy),
+        right: rc_normal.right.saturating_add(dx),
+        bottom: rc_normal.bottom.saturating_add(dy),
+    }
+}
+
+/// 保存済みウィンドウ矩形を対象モニタのワークエリアと DPI へ安全にクランプする（高 DPI 狭小モニタでもパニックしない）。
+pub(crate) fn clamp_restored_window_rect(
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+    wa: RECT,
+    sys_dpi: u32,
+) -> (i32, i32, i32, i32) {
+    let max_w = (wa.right - wa.left).max(320);
+    let max_h = (wa.bottom - wa.top).max(240);
+    let min_w = scale_dpi(720, sys_dpi).min(max_w);
+    let min_h = scale_dpi(500, sys_dpi).min(max_h);
+    let w = sw.clamp(min_w, max_w);
+    let h = sh.clamp(min_h, max_h);
+    let x = sx.clamp(wa.left, (wa.right - w).max(wa.left));
+    let y = sy.clamp(wa.top, (wa.bottom - h).max(wa.top));
+    (x, y, w, h)
+}
+
+fn should_handle_setting_change(lparam: LPARAM) -> bool {
+    if lparam == 0 {
+        return true;
+    }
+    let ptr = lparam as *const u16;
+    let mut len = 0usize;
+    const MAX_LEN: usize = 64;
+    while len < MAX_LEN {
+        let ch = unsafe { *ptr.add(len) };
+        if ch == 0 {
+            break;
+        }
+        len += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let name = String::from_utf16_lossy(slice);
+    name.eq_ignore_ascii_case("ImmersiveColorSet")
+        || name.eq_ignore_ascii_case("HighContrast")
+        || name.eq_ignore_ascii_case("WindowsThemeElement")
+        || name.eq_ignore_ascii_case("Policy")
+}
+
+fn apply_system_theme_refresh(hwnd: HWND) {
+    let hc = is_high_contrast();
+    let dm = is_dark_mode(hc);
+    with_ui_and_state_mut(|handles, state| {
+        state.high_contrast = hc;
+        state.dark_mode = dm;
+        handles.theme.update_dark_mode(dm);
+        apply_window_dwm_attributes(hwnd, dm);
+        apply_theme_to_main_controls(handles, hc, dm);
+        unsafe {
+            let _ = RedrawWindow(
+                hwnd,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
+        }
+    });
+}
+
 unsafe fn handle_wm_destroy(hwnd: HWND) -> LRESULT {
     unsafe {
         KillTimer(hwnd, TIMER_AUTO_AWAY);
@@ -1396,12 +1532,42 @@ unsafe fn handle_wm_destroy(hwnd: HWND) -> LRESULT {
     let mut wp: WINDOWPLACEMENT = unsafe { zeroed() };
     wp.length = size_of::<WINDOWPLACEMENT>() as u32;
     let has_wp = unsafe { GetWindowPlacement(hwnd, &raw mut wp) } != 0;
+    let saved_rect = if has_wp {
+        if wp.showCmd == SW_SHOWNORMAL as u32 {
+            let mut wr: RECT = unsafe { zeroed() };
+            if unsafe { GetWindowRect(hwnd, &raw mut wr) } != 0 {
+                Some(wr)
+            } else {
+                Some(wp.rcNormalPosition)
+            }
+        } else {
+            let hmon = if wp.showCmd == SW_SHOWMAXIMIZED as u32 {
+                unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+            } else {
+                unsafe { MonitorFromRect(&raw const wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST) }
+            };
+            let mut mi: MONITORINFO = unsafe { zeroed() };
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            if !hmon.is_null() && unsafe { GetMonitorInfoW(hmon, &raw mut mi) } != 0 {
+                Some(workspace_rect_to_screen_rect(
+                    wp.rcNormalPosition,
+                    mi.rcWork,
+                    mi.rcMonitor,
+                ))
+            } else {
+                Some(wp.rcNormalPosition)
+            }
+        }
+    } else {
+        None
+    };
     with_ui_and_state_mut(|handles, state| {
-        if !state.multi_instance && has_wp {
-            let rc = wp.rcNormalPosition;
+        if !state.multi_instance
+            && let Some(rc) = saved_rect
+        {
             let w = rc.right - rc.left;
             let h = rc.bottom - rc.top;
-            if w >= 720 && h >= 500 {
+            if w >= 320 && h >= 240 {
                 state.config.window_x = Some(rc.left);
                 state.config.window_y = Some(rc.top);
                 state.config.window_width = Some(w);
@@ -1544,8 +1710,19 @@ unsafe extern "system" fn main_wnd_proc(
                 }
                 let dpi = with_state(|s| s.dpi).unwrap_or(96);
                 let mmi = &mut *(lparam as *mut MINMAXINFO);
-                mmi.ptMinTrackSize.x = scale_dpi(720, dpi);
-                mmi.ptMinTrackSize.y = scale_dpi(500, dpi);
+                let mut min_w = scale_dpi(720, dpi);
+                let mut min_h = scale_dpi(500, dpi);
+                let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi: MONITORINFO = zeroed();
+                mi.cbSize = size_of::<MONITORINFO>() as u32;
+                if !hmon.is_null() && GetMonitorInfoW(hmon, &raw mut mi) != 0 {
+                    let max_w = (mi.rcWork.right - mi.rcWork.left).max(320);
+                    let max_h = (mi.rcWork.bottom - mi.rcWork.top).max(240);
+                    min_w = min_w.min(max_w);
+                    min_h = min_h.min(max_h);
+                }
+                mmi.ptMinTrackSize.x = min_w;
+                mmi.ptMinTrackSize.y = min_h;
                 0
             }
             WM_DPICHANGED => {
@@ -1557,17 +1734,14 @@ unsafe extern "system" fn main_wnd_proc(
                 apply_dpi_change(hwnd, new_dpi.max(96), suggested);
                 0
             }
-            WM_SETTINGCHANGE | WM_THEMECHANGED => {
-                let hc = is_high_contrast();
-                let dm = is_dark_mode(hc);
-                with_ui_and_state_mut(|handles, state| {
-                    state.high_contrast = hc;
-                    state.dark_mode = dm;
-                    handles.theme.update_dark_mode(dm);
-                    apply_window_dwm_attributes(hwnd, dm);
-                    apply_theme_to_main_controls(handles, hc, dm);
-                    let _ = InvalidateRect(hwnd, null(), 1);
-                });
+            WM_SETTINGCHANGE => {
+                if should_handle_setting_change(lparam) {
+                    apply_system_theme_refresh(hwnd);
+                }
+                0
+            }
+            WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+                apply_system_theme_refresh(hwnd);
                 0
             }
             WM_ERASEBKGND => {
@@ -1755,12 +1929,7 @@ pub(crate) fn run_app(
                 let mut mi: MONITORINFO = unsafe { zeroed() };
                 mi.cbSize = size_of::<MONITORINFO>() as u32;
                 if unsafe { GetMonitorInfoW(hmon, &raw mut mi) } != 0 {
-                    let wa = mi.rcWork;
-                    let w = sw.clamp(scale_dpi(720, sys_dpi), (wa.right - wa.left).max(720));
-                    let h = sh.clamp(scale_dpi(500, sys_dpi), (wa.bottom - wa.top).max(500));
-                    let x = sx.clamp(wa.left, (wa.right - w).max(wa.left));
-                    let y = sy.clamp(wa.top, (wa.bottom - h).max(wa.top));
-                    (x, y, w, h)
+                    clamp_restored_window_rect(sx, sy, sw, sh, mi.rcWork, sys_dpi)
                 } else {
                     let (cx, cy) = center_rect_on_cursor_monitor(default_w, default_h);
                     (cx, cy, default_w, default_h)
@@ -1934,5 +2103,48 @@ mod tests {
         ));
         assert!(!is_window_placement_maximized(SW_SHOWMINIMIZED as u32, 0));
         assert!(!is_window_placement_maximized(SW_SHOWNORMAL as u32, 0));
+    }
+
+    #[test]
+    fn clamp_restored_window_rect_does_not_panic_on_high_dpi_narrow_monitor() {
+        // 200% DPI (192) で scale_dpi(720, 192)=1440 > 狭小ワークエリア幅 1280 でもパニックしない
+        let wa = RECT {
+            left: 0,
+            top: 40,
+            right: 1280,
+            bottom: 720,
+        };
+        let (x, y, w, h) = clamp_restored_window_rect(-100, 0, 1600, 1000, wa, 192);
+        assert_eq!(w, 1280);
+        assert_eq!(h, 680);
+        assert_eq!(x, 0);
+        assert_eq!(y, 40);
+    }
+
+    #[test]
+    fn workspace_rect_to_screen_rect_compensates_top_and_left_taskbar() {
+        let rc_normal = RECT {
+            left: 100,
+            top: 50,
+            right: 900,
+            bottom: 650,
+        };
+        let rc_monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let rc_work = RECT {
+            left: 60,
+            top: 40,
+            right: 1920,
+            bottom: 1080,
+        };
+        let screen = workspace_rect_to_screen_rect(rc_normal, rc_work, rc_monitor);
+        assert_eq!(screen.left, 160);
+        assert_eq!(screen.top, 90);
+        assert_eq!(screen.right, 960);
+        assert_eq!(screen.bottom, 690);
     }
 }

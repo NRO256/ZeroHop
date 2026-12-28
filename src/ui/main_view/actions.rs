@@ -1,6 +1,6 @@
 //! メイン画面のメッセージ操作（送信・詳細表示・再送・テキスト保存）。
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetParent, SetWindowTextW};
@@ -18,7 +18,7 @@ use super::super::state_helpers::{with_ui, with_ui_and_state_mut};
 use super::super::transfer_ui::process_pending_file_offers;
 use super::super::{
     default_chat_log_filename, format_chat_log_export_text, format_unix_datetime,
-    is_message_retryable, read_window_text_zeroizing, to_wide,
+    is_message_retryable, read_window_text_zeroizing, to_wide, try_auto_logout_if_due,
 };
 use super::{set_notice_text, sync_reply_bar};
 
@@ -157,12 +157,24 @@ pub(crate) fn open_selected_message_detail(hwnd_parent: HWND) {
     let target_row = with_ui_and_state_mut(|handles, state| {
         state.modal_open = false;
         if action == DetailDialogAction::Retry && state.app_state == AppStateKind::LoggedIn {
-            let _ = state.cmd_tx.try_send(UiCommand::RetryChat {
-                thread,
-                message_id: msg_id,
-            });
-            set_notice_text(handles, state, "未達メッセージの再送を試行しています...");
+            if state
+                .cmd_tx
+                .try_send(UiCommand::RetryChat {
+                    thread,
+                    message_id: msg_id,
+                })
+                .is_ok()
+            {
+                set_notice_text(handles, state, "未達メッセージの再送を試行しています...");
+            } else {
+                set_notice_text(
+                    handles,
+                    state,
+                    "再送要求の送信に失敗しました。少し待ってから再度お試しください。",
+                );
+            }
         }
+        try_auto_logout_if_due(state, Instant::now());
         let current_len = state.log_reader.thread_len(&state.active_thread);
         (current_len > 0).then(|| row.min(current_len - 1))
     })
@@ -195,11 +207,22 @@ pub(crate) fn retry_selected_message() {
                 is_message_retryable(&m.delivery, m.is_deleted).then(|| m.message_id.clone())
             });
         if let Some(Some(message_id)) = found {
-            let _ = state.cmd_tx.try_send(UiCommand::RetryChat {
-                thread: state.active_thread.clone(),
-                message_id,
-            });
-            set_notice_text(handles, state, "未達メッセージの再送を試行しています...");
+            if state
+                .cmd_tx
+                .try_send(UiCommand::RetryChat {
+                    thread: state.active_thread.clone(),
+                    message_id,
+                })
+                .is_ok()
+            {
+                set_notice_text(handles, state, "未達メッセージの再送を試行しています...");
+            } else {
+                set_notice_text(
+                    handles,
+                    state,
+                    "再送要求の送信に失敗しました。少し待ってから再度お試しください。",
+                );
+            }
         } else {
             set_notice_text(
                 handles,
@@ -271,6 +294,7 @@ pub(crate) fn export_current_chat_log(hwnd_parent: HWND) {
         if let Some(msg) = notice_msg {
             set_notice_text(handles, state, &msg);
         }
+        try_auto_logout_if_due(state, Instant::now());
         if !state.last_focus.is_null() {
             state.last_focus
         } else {

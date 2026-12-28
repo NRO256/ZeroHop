@@ -305,6 +305,7 @@ pub(crate) fn handle_lv_customdraw(lparam: LPARAM, state: &UiState) -> LRESULT {
                             target_count,
                             acked_peers,
                             failed_peers,
+                            ..
                         } if *target_count > 0
                             && failed_peers.is_empty()
                             && acked_peers.len() >= *target_count

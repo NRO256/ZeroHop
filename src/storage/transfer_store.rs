@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -17,6 +18,67 @@ use crate::storage::cache_wipe::{clear_readonly_if_needed, overwrite_zero_best_e
 use crate::storage::paths::AppPaths;
 
 const IO_BUF_BYTES: usize = MAX_FILE_CHUNK_RAW_BYTES;
+
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_not_symlink(path: &Path) -> Result<(), TransferStoreError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(TransferStoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "シンボリックリンク先には一時ファイルを作成できません",
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(TransferStoreError::Io(err)),
+    }
+}
+
+fn shred_and_remove_file(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if is_symlink_or_reparse_point(&meta) {
+            return;
+        }
+        clear_readonly_if_needed(path, false);
+        overwrite_zero_best_effort(path, meta.len());
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn rename_with_sharing_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let delays_ms = [20u64, 40, 80];
+    let mut attempt = 0usize;
+    loop {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = matches!(err.raw_os_error(), Some(32 | 33));
+                if retryable && attempt < delays_ms.len() {
+                    std::thread::sleep(Duration::from_millis(delays_ms[attempt]));
+                    attempt += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum TransferStoreError {
@@ -143,7 +205,11 @@ impl EncryptedTransferTempFile {
         if path.parent() != Some(transfers_dir.as_path()) {
             return Err(TransferStoreError::InvalidTransferId);
         }
+        ensure_not_symlink(&cache_dir)?;
+        ensure_not_symlink(&transfers_dir)?;
         std::fs::create_dir_all(&transfers_dir)?;
+        ensure_not_symlink(&cache_dir)?;
+        ensure_not_symlink(&transfers_dir)?;
 
         let file = OpenOptions::new()
             .create_new(true)
@@ -311,12 +377,12 @@ impl EncryptedTransferTempFile {
         self.file = Some(file);
 
         if let Err(err) = decrypt_res {
-            let _ = std::fs::remove_file(&tmp_out_path);
+            shred_and_remove_file(&tmp_out_path);
             return Err(err);
         }
 
         if written_bytes != expected_size {
-            let _ = std::fs::remove_file(&tmp_out_path);
+            shred_and_remove_file(&tmp_out_path);
             return Err(TransferStoreError::ChecksumMismatch);
         }
 
@@ -325,12 +391,12 @@ impl EncryptedTransferTempFile {
         let matched = actual_hex.len() == expected_lower.len()
             && bool::from(actual_hex.as_bytes().ct_eq(expected_lower.as_bytes()));
         if !matched {
-            let _ = std::fs::remove_file(&tmp_out_path);
+            shred_and_remove_file(&tmp_out_path);
             return Err(TransferStoreError::ChecksumMismatch);
         }
 
-        if let Err(err) = std::fs::rename(&tmp_out_path, dest_path) {
-            let _ = std::fs::remove_file(&tmp_out_path);
+        if let Err(err) = rename_with_sharing_retry(&tmp_out_path, dest_path) {
+            shred_and_remove_file(&tmp_out_path);
             return Err(TransferStoreError::Io(err));
         }
 

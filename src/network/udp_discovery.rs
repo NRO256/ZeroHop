@@ -75,34 +75,34 @@ pub fn process_udp_datagram(
         now_inst,
         now_unix,
     } = ctx;
+    let norm_src = normalize_ip(src_ip);
     if datagram.len() < UDP_HEADER_LEN || datagram[0..4] != UDP_MAGIC {
         return UdpProcessOutcome::Ignored;
     }
-    if !ip_limiter.allow_at(src_ip, now_inst) {
+    if !ip_limiter.allow_at(norm_src, now_inst) {
         return UdpProcessOutcome::Ignored;
     }
 
     let payload = match decode_udp_frame(beacon_key, datagram) {
         Ok(p) => p,
         Err(ProtocolError::VersionMismatch { received_version }) => {
-            if anomaly_limiter.allow_at(src_ip, now_inst) {
+            if anomaly_limiter.allow_at(norm_src, now_inst) {
                 return UdpProcessOutcome::Anomaly(AnomalyEvent::ProtocolVersionMismatch {
-                    peer_ip: src_ip,
+                    peer_ip: norm_src,
                     received_version,
                 });
             }
             return UdpProcessOutcome::Ignored;
         }
         Err(ProtocolError::DecryptionFailed) => {
-            if anomaly_limiter.allow_at(src_ip, now_inst) {
-                return UdpProcessOutcome::Anomaly(AnomalyEvent::KeyMismatch { peer_ip: src_ip });
+            if anomaly_limiter.allow_at(norm_src, now_inst) {
+                return UdpProcessOutcome::Anomaly(AnomalyEvent::KeyMismatch { peer_ip: norm_src });
             }
             return UdpProcessOutcome::Ignored;
         }
         Err(_) => return UdpProcessOutcome::Ignored,
     };
 
-    let norm_src = normalize_ip(src_ip);
     match payload {
         UdpPayload::Beacon {
             ref peer_id,
@@ -125,9 +125,9 @@ pub fn process_udp_datagram(
             if let Err(skew_seconds) =
                 check_timestamp_window(timestamp, now_unix, DEFAULT_TIMESTAMP_WINDOW_SECS)
             {
-                if anomaly_limiter.allow_at(src_ip, now_inst) {
+                if anomaly_limiter.allow_at(norm_src, now_inst) {
                     return UdpProcessOutcome::Anomaly(AnomalyEvent::ClockSkew {
-                        peer_ip: src_ip,
+                        peer_ip: norm_src,
                         skew_seconds,
                     });
                 }
@@ -140,7 +140,7 @@ pub fn process_udp_datagram(
                 return UdpProcessOutcome::Ignored;
             }
             UdpProcessOutcome::Beacon {
-                peer_ip: src_ip,
+                peer_ip: norm_src,
                 peer_id: peer_id.clone(),
                 display_name: clean_name,
                 tcp_port,
@@ -167,16 +167,16 @@ pub fn process_udp_datagram(
             if let Err(skew_seconds) =
                 check_timestamp_window(timestamp, now_unix, DEFAULT_TIMESTAMP_WINDOW_SECS)
             {
-                if anomaly_limiter.allow_at(src_ip, now_inst) {
+                if anomaly_limiter.allow_at(norm_src, now_inst) {
                     return UdpProcessOutcome::Anomaly(AnomalyEvent::ClockSkew {
-                        peer_ip: src_ip,
+                        peer_ip: norm_src,
                         skew_seconds,
                     });
                 }
                 return UdpProcessOutcome::Ignored;
             }
             UdpProcessOutcome::Bye {
-                peer_ip: src_ip,
+                peer_ip: norm_src,
                 peer_id: peer_id.clone(),
                 timestamp,
                 seq,

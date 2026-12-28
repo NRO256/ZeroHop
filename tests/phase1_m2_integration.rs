@@ -283,6 +283,7 @@ async fn manual_peer_hello_direct_ack_and_broadcast_selective_retry() {
                         target_count: 2,
                         acked_peers,
                         failed_peers,
+                        ..
                     } if acked_peers.contains(&bob_id) && failed_peers.contains(&carol_id)
                 )
             })

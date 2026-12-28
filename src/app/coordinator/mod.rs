@@ -40,7 +40,10 @@ use crate::storage::format_user_friendly_storage_error;
 use crate::storage::paths::AppPaths;
 
 use discovery::PeerSeqTracker;
-use transfer::{ActiveInboundTransfer, OutboundTransferState, PendingInboundOffer};
+use transfer::{
+    ActiveInboundTransfer, DEFAULT_FILE_OFFER_TIMEOUT, DEFAULT_FILE_TRANSFER_IDLE_TIMEOUT,
+    OutboundTransferState, PendingInboundOffer,
+};
 
 const HELLO_REPLY_COOLDOWN: Duration = Duration::from_secs(5);
 const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
@@ -138,6 +141,8 @@ pub struct CoordinatorOptions {
     pub beacon_interval: Duration,
     pub peer_timeout_secs: i64,
     pub nic_refresh_interval: Duration,
+    pub file_offer_timeout: Duration,
+    pub file_transfer_idle_timeout: Duration,
 }
 
 impl CoordinatorOptions {
@@ -153,6 +158,8 @@ impl CoordinatorOptions {
             beacon_interval: DEFAULT_BEACON_INTERVAL,
             peer_timeout_secs: DEFAULT_PEER_TIMEOUT_SECS,
             nic_refresh_interval: DEFAULT_NIC_REFRESH_INTERVAL,
+            file_offer_timeout: DEFAULT_FILE_OFFER_TIMEOUT,
+            file_transfer_idle_timeout: DEFAULT_FILE_TRANSFER_IDLE_TIMEOUT,
         }
     }
 
@@ -172,6 +179,8 @@ impl CoordinatorOptions {
             beacon_interval: Duration::from_secs(10),
             peer_timeout_secs: DEFAULT_PEER_TIMEOUT_SECS,
             nic_refresh_interval: Duration::from_secs(300),
+            file_offer_timeout: DEFAULT_FILE_OFFER_TIMEOUT,
+            file_transfer_idle_timeout: DEFAULT_FILE_TRANSFER_IDLE_TIMEOUT,
         }
     }
 }
@@ -260,6 +269,9 @@ struct ActiveSession {
     pending_inbound_offers: HashMap<String, PendingInboundOffer>,
     active_inbound_transfers: HashMap<String, ActiveInboundTransfer>,
     pending_early_deletes: HashMap<(String, String), Instant>,
+    unlock_in_progress: bool,
+    unlock_fail_count: u32,
+    unlock_blocked_until: Option<Instant>,
 }
 
 impl ActiveSession {
@@ -327,6 +339,12 @@ impl ActiveSession {
         for (mut pid, _) in self.recent_peer_hello_sent.drain() {
             pid.zeroize();
         }
+        for (_, mut temp_id) in self.manual_pending_endpoints.drain() {
+            temp_id.zeroize();
+        }
+        self.unlock_in_progress = false;
+        self.unlock_fail_count = 0;
+        self.unlock_blocked_until = None;
         self.keys.zeroize_now();
     }
 }
@@ -613,26 +631,53 @@ impl Coordinator {
                 false
             }
             UiCommand::LockScreen => {
-                if self.state == AppStateKind::LoggedIn && self.active.is_some() {
+                if self.state == AppStateKind::LoggedIn
+                    && let Some(active) = &mut self.active
+                {
+                    active.unlock_in_progress = false;
+                    active.unlock_fail_count = 0;
+                    active.unlock_blocked_until = None;
                     self.set_state(AppStateKind::Locked);
                     self.emit(AppEvent::ScreenLocked);
                 }
                 false
             }
             UiCommand::UnlockScreen { password } => {
-                if self.state == AppStateKind::Locked && self.active.is_some() {
+                if self.state == AppStateKind::Locked
+                    && let Some(active) = &mut self.active
+                {
+                    if active.unlock_in_progress {
+                        return false;
+                    }
+                    let now = Instant::now();
+                    if let Some(until) = active.unlock_blocked_until
+                        && now < until
+                    {
+                        let rem = until.saturating_duration_since(now).as_secs().max(1);
+                        self.emit(AppEvent::ScreenUnlockResult {
+                            ok: false,
+                            retry_after_secs: Some(rem),
+                        });
+                        return false;
+                    }
+                    active.unlock_in_progress = true;
                     let params = self.options.argon2_params;
                     let tx = internal_tx.clone();
-                    tokio::spawn(async move {
-                        let candidate = tokio::task::spawn_blocking(move || {
+                    let cancel = active.cancel.clone();
+                    active.outbound_tasks.spawn(async move {
+                        let kdf_task = tokio::task::spawn_blocking(move || {
                             derive_lock_verifier(&password, params).ok()
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                        let _ = tx
-                            .send(InternalMsg::UnlockCheckFinished { candidate })
-                            .await;
+                        });
+                        tokio::select! {
+                            _ = cancel.cancelled() => {},
+                            res = kdf_task => {
+                                let candidate = res.ok().flatten();
+                                tokio::select! {
+                                    _ = cancel.cancelled() => {},
+                                    _ = tx.send(InternalMsg::UnlockCheckFinished { candidate }) => {},
+                                }
+                            }
+                        }
                     });
                 }
                 false
@@ -958,6 +1003,9 @@ impl Coordinator {
             pending_inbound_offers: HashMap::new(),
             active_inbound_transfers: HashMap::new(),
             pending_early_deletes: HashMap::new(),
+            unlock_in_progress: false,
+            unlock_fail_count: 0,
+            unlock_blocked_until: None,
         });
 
         self.set_state(AppStateKind::LoggedIn);
@@ -1007,6 +1055,7 @@ impl Coordinator {
             }
             InternalMsg::SweepTick => {
                 self.sweep_timed_out_peers();
+                self.sweep_timed_out_transfers();
             }
             InternalMsg::NicRefreshTick => {
                 if self.options.bind_ip_override.is_none() {
@@ -1079,17 +1128,44 @@ impl Coordinator {
                 }
             }
             InternalMsg::UnlockCheckFinished { candidate } => {
-                let ok = if self.state == AppStateKind::Locked
-                    && let (Some(active), Some(cand)) = (&self.active, candidate.as_ref())
-                {
-                    active.keys.verify_lock_verifier(cand)
+                let outcome = if let Some(active) = &mut self.active {
+                    active.unlock_in_progress = false;
+                    if self.state != AppStateKind::Locked {
+                        None
+                    } else {
+                        let ok = candidate
+                            .as_ref()
+                            .is_some_and(|cand| active.keys.verify_lock_verifier(cand));
+                        if ok {
+                            active.unlock_fail_count = 0;
+                            active.unlock_blocked_until = None;
+                            Some((true, None))
+                        } else {
+                            active.unlock_fail_count = active.unlock_fail_count.saturating_add(1);
+                            let retry_after_secs = if active.unlock_fail_count >= 3 {
+                                let shift = (active.unlock_fail_count - 3).min(4);
+                                let secs = (1u64 << shift).min(10);
+                                active.unlock_blocked_until =
+                                    Some(Instant::now() + Duration::from_secs(secs));
+                                Some(secs)
+                            } else {
+                                None
+                            };
+                            Some((false, retry_after_secs))
+                        }
+                    }
                 } else {
-                    false
+                    None
                 };
-                if ok {
-                    self.set_state(AppStateKind::LoggedIn);
+                if let Some((ok, retry_after_secs)) = outcome {
+                    if ok {
+                        self.set_state(AppStateKind::LoggedIn);
+                    }
+                    self.emit(AppEvent::ScreenUnlockResult {
+                        ok,
+                        retry_after_secs,
+                    });
                 }
-                self.emit(AppEvent::ScreenUnlockResult { ok });
             }
             InternalMsg::FileOfferPrepared {
                 transfer_id,
@@ -1112,17 +1188,23 @@ impl Coordinator {
                 transfer_id,
                 transferred_bytes,
             } => {
-                if let Some(active) = &self.active
-                    && let Some(tr) = active.outbound_transfers.get(&transfer_id)
+                let ev = if let Some(active) = &mut self.active
+                    && let Some(tr) = active.outbound_transfers.get_mut(&transfer_id)
                 {
-                    self.emit(AppEvent::FileTransferProgress {
+                    tr.last_activity = Instant::now();
+                    Some(AppEvent::FileTransferProgress {
                         transfer_id,
                         peer_id: tr.peer_id.clone(),
                         filename: tr.filename.clone(),
                         is_sending: true,
                         transferred_bytes,
                         total_bytes: tr.file_size,
-                    });
+                    })
+                } else {
+                    None
+                };
+                if let Some(ev) = ev {
+                    self.emit(ev);
                 }
             }
             InternalMsg::FileStreamSendFinished {

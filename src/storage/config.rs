@@ -1,7 +1,8 @@
-use std::fs::OpenOptions;
-use std::io::{ErrorKind, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -138,29 +139,8 @@ fn is_readonly_or_permission_error(err: &std::io::Error) -> bool {
 
 pub fn load_config(paths: &AppPaths) -> ConfigLoadResult {
     let config_path = paths.config_path();
-    let meta = match std::fs::metadata(&config_path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            return ConfigLoadResult::NotFoundUsingDefault(LocalConfig::default());
-        }
-        Err(err) => {
-            return ConfigLoadResult::CorruptedUsingDefault {
-                config: LocalConfig::default(),
-                reason: format!("設定ファイルメタデータ読込エラー: {err}"),
-            };
-        }
-    };
-    if meta.len() > MAX_CONFIG_FILE_BYTES {
-        return ConfigLoadResult::CorruptedUsingDefault {
-            config: LocalConfig::default(),
-            reason: format!(
-                "設定ファイルサイズが上限（{MAX_CONFIG_FILE_BYTES} バイト）を超過しています: {} バイト",
-                meta.len()
-            ),
-        };
-    }
-    let content = match std::fs::read_to_string(&config_path) {
-        Ok(text) => text,
+    let file = match File::open(&config_path) {
+        Ok(f) => f,
         Err(err) if err.kind() == ErrorKind::NotFound => {
             return ConfigLoadResult::NotFoundUsingDefault(LocalConfig::default());
         }
@@ -168,6 +148,33 @@ pub fn load_config(paths: &AppPaths) -> ConfigLoadResult {
             return ConfigLoadResult::CorruptedUsingDefault {
                 config: LocalConfig::default(),
                 reason: format!("設定ファイル読込エラー: {err}"),
+            };
+        }
+    };
+    let mut raw_bytes = Vec::new();
+    if let Err(err) = file
+        .take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
+    {
+        return ConfigLoadResult::CorruptedUsingDefault {
+            config: LocalConfig::default(),
+            reason: format!("設定ファイル読込エラー: {err}"),
+        };
+    }
+    if raw_bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return ConfigLoadResult::CorruptedUsingDefault {
+            config: LocalConfig::default(),
+            reason: format!(
+                "設定ファイルサイズが上限（{MAX_CONFIG_FILE_BYTES} バイト）を超過しています"
+            ),
+        };
+    }
+    let content = match String::from_utf8(raw_bytes) {
+        Ok(text) => text,
+        Err(err) => {
+            return ConfigLoadResult::CorruptedUsingDefault {
+                config: LocalConfig::default(),
+                reason: format!("設定ファイルUTF-8変換エラー: {err}"),
             };
         }
     };
@@ -182,6 +189,25 @@ pub fn load_config(paths: &AppPaths) -> ConfigLoadResult {
             config: LocalConfig::default(),
             reason: format!("設定JSON解析失敗: {err}"),
         },
+    }
+}
+
+fn rename_with_sharing_retry(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    let delays_ms = [20u64, 40, 80];
+    let mut attempt = 0usize;
+    loop {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = matches!(err.raw_os_error(), Some(32 | 33));
+                if retryable && attempt < delays_ms.len() {
+                    std::thread::sleep(Duration::from_millis(delays_ms[attempt]));
+                    attempt += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
     }
 }
 
@@ -222,7 +248,10 @@ pub fn save_config(
         Err(err) => return Err(StorageError::Io(err)),
     };
 
-    if let Err(err) = file.write_all(json.as_bytes()).and_then(|()| file.flush()) {
+    if let Err(err) = file
+        .write_all(json.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
         drop(file);
         let _ = std::fs::remove_file(&tmp_path);
         if is_readonly_or_permission_error(&err) {
@@ -234,7 +263,7 @@ pub fn save_config(
     }
     drop(file);
 
-    match std::fs::rename(&tmp_path, &config_path) {
+    match rename_with_sharing_retry(&tmp_path, &config_path) {
         Ok(()) => Ok(ConfigSaveOutcome::Saved),
         Err(err) if is_readonly_or_permission_error(&err) => {
             let _ = std::fs::remove_file(&tmp_path);

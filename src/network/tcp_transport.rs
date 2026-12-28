@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -210,8 +210,13 @@ pub async fn send_file_chunks_stream(params: FileChunkSendParams) -> Result<(), 
         cancel,
         progress_tx,
     } = params;
-    let file = std::fs::File::open(&file_path)?;
-    let mut reader = BufReader::with_capacity(MAX_FILE_CHUNK_RAW_BYTES, file);
+    let mut file = tokio::task::spawn_blocking(move || std::fs::File::open(&file_path))
+        .await
+        .map_err(|_| {
+            NetworkError::Io(std::io::Error::other(
+                "ファイル読み込みタスクが中断されました",
+            ))
+        })??;
 
     let mut stream = tokio::select! {
         _ = cancel.cancelled() => return Err(NetworkError::Cancelled),
@@ -229,11 +234,33 @@ pub async fn send_file_chunks_stream(params: FileChunkSendParams) -> Result<(), 
         if cancel.is_cancelled() {
             return Err(NetworkError::Cancelled);
         }
-        let n = reader.read(&mut buf)?;
+        let read_task = tokio::task::spawn_blocking(move || {
+            let res = file.read(&mut buf);
+            (file, buf, res)
+        });
+        let (next_file, next_buf, read_res) = tokio::select! {
+            _ = cancel.cancelled() => return Err(NetworkError::Cancelled),
+            joined = read_task => {
+                joined.map_err(|_| {
+                    NetworkError::Io(std::io::Error::other(
+                        "ファイル読み込みタスクが中断されました",
+                    ))
+                })?
+            }
+        };
+        file = next_file;
+        buf = next_buf;
+        let n = read_res?;
         if n == 0 {
             break;
         }
         total_sent = total_sent.saturating_add(n as u64);
+        if total_sent > expected_size {
+            return Err(NetworkError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "送信中にファイルサイズが変化しました",
+            )));
+        }
         let header = FileChunkHeader {
             transfer_id: transfer_id.clone(),
             sender_id: sender_id.clone(),
@@ -625,6 +652,7 @@ pub fn spawn_tcp_listener_task(
                     let tx_clone = tx.clone();
                     let limiter_clone = Arc::clone(&anomaly_limiter);
                     let conn_cancel = cancel.clone();
+                    let norm_peer_ip = normalize_ip(remote_addr.ip());
                     conn_tasks.spawn(async move {
                         let _ip_guard = ip_guard;
                         let _permit = permit;
@@ -632,7 +660,7 @@ pub fn spawn_tcp_listener_task(
                             _ = conn_cancel.cancelled() => {},
                             _ = handle_incoming_connection(
                                 stream,
-                                remote_addr.ip(),
+                                norm_peer_ip,
                                 key_copy,
                                 tx_clone,
                                 limiter_clone,

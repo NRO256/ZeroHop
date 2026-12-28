@@ -11,6 +11,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
 use zerohop::domain::model::{DeliveryState, InMemoryChatMessage, PeerView, ThreadKey};
+use zerohop::domain::validation::is_unsafe_invisible_format;
 use zerohop::network::nic::NicInfo;
 use zeroize::Zeroizing;
 
@@ -118,6 +119,9 @@ pub(crate) fn normalize_crlf(body: &str) -> String {
 fn sanitize_filename_segment(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.chars() {
+        if is_unsafe_invisible_format(ch) {
+            continue;
+        }
         if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
             out.push('_');
         } else {
@@ -193,6 +197,7 @@ pub(crate) fn is_message_retryable(delivery: &DeliveryState, is_deleted: bool) -
             target_count,
             acked_peers,
             failed_peers,
+            ..
         } => *target_count > 0 && (!failed_peers.is_empty() || acked_peers.len() < *target_count),
         DeliveryState::Received | DeliveryState::DirectDelivered => false,
     }
@@ -372,6 +377,7 @@ mod tests {
         assert!(!is_message_retryable(
             &DeliveryState::Broadcast {
                 target_count: 1,
+                target_peers: HashSet::new(),
                 acked_peers: acked.clone(),
                 failed_peers: Vec::new(),
             },
@@ -380,6 +386,7 @@ mod tests {
         assert!(is_message_retryable(
             &DeliveryState::Broadcast {
                 target_count: 2,
+                target_peers: HashSet::new(),
                 acked_peers: acked,
                 failed_peers: vec!["p2".to_string()],
             },
