@@ -96,6 +96,7 @@ pub(super) struct ActiveInboundTransfer {
     pub temp_file: Option<EncryptedTransferTempFile>,
     pub last_reported_bytes: u64,
     pub last_activity: Instant,
+    pub cancel_token: CancellationToken,
 }
 
 impl Drop for ActiveInboundTransfer {
@@ -363,6 +364,11 @@ impl Coordinator {
             } else {
                 match EncryptedTransferTempFile::create(&self.options.paths, &transfer_id) {
                     Ok(temp_file) => {
+                        active.inbound_transfer_registry.register(
+                            transfer_id.clone(),
+                            offer_peer_addr.ip(),
+                            offer_peer_id.clone(),
+                        );
                         active.active_inbound_transfers.insert(
                             transfer_id.clone(),
                             ActiveInboundTransfer {
@@ -375,6 +381,7 @@ impl Coordinator {
                                 temp_file: Some(temp_file),
                                 last_reported_bytes: 0,
                                 last_activity: Instant::now(),
+                                cancel_token: active.cancel.child_token(),
                             },
                         );
                         accepted = true;
@@ -440,9 +447,11 @@ impl Coordinator {
             return;
         }
         if let Some(tr) = active.active_inbound_transfers.remove(transfer_id) {
+            active.inbound_transfer_registry.unregister(transfer_id);
             let peer_id = tr.peer_id.clone();
             let peer_addr = tr.peer_addr;
             let filename = tr.filename.clone();
+            tr.cancel_token.cancel();
             drop(tr);
             spawn_file_cancel_async(active, peer_addr, transfer_id.to_string());
             self.emit(AppEvent::FileTransferFinished {
@@ -627,8 +636,10 @@ impl Coordinator {
             }
             1 => {
                 if let Some(removed) = active.active_inbound_transfers.remove(transfer_id) {
+                    active.inbound_transfer_registry.unregister(transfer_id);
                     let peer_id = removed.peer_id.clone();
                     let filename = removed.filename.clone();
+                    removed.cancel_token.cancel();
                     drop(removed);
                     self.emit(AppEvent::FileTransferFinished {
                         transfer_id: transfer_id.to_string(),
@@ -844,6 +855,7 @@ impl Coordinator {
             .saturating_add(chunk.data.len() as u64)
             > tr.expected_size
         {
+            active.inbound_transfer_registry.unregister(&transfer_id);
             let removed = active.active_inbound_transfers.remove(&transfer_id);
             if let Some(r) = removed {
                 let peer_id = r.peer_id.clone();
@@ -863,6 +875,7 @@ impl Coordinator {
         if let Err(err) =
             temp_file.append_encrypted_chunk(&temp_disk_key, chunk.header.chunk_index, &chunk.data)
         {
+            active.inbound_transfer_registry.unregister(&transfer_id);
             let removed = active.active_inbound_transfers.remove(&transfer_id);
             if let Some(r) = removed {
                 let peer_id = r.peer_id.clone();
@@ -891,20 +904,23 @@ impl Coordinator {
             let Some(temp_file_owned) = tr.temp_file.take() else {
                 return;
             };
+            active.inbound_transfer_registry.unregister(&transfer_id);
             let save_path = tr.save_path.clone();
             let expected_size = tr.expected_size;
             let expected_sha256_hex = tr.expected_sha256_hex.clone();
             let tx_fin = internal_tx.clone();
-            let cancel = active.cancel.clone();
+            let cancel_token = tr.cancel_token.clone();
+            let blocking_cancel = cancel_token.clone();
             let tid = transfer_id;
             active.outbound_tasks.spawn(async move {
                 let res = tokio::task::spawn_blocking(move || {
                     temp_file_owned
-                        .finalize_and_verify(
+                        .finalize_and_verify_cancellable(
                             &temp_disk_key,
                             &save_path,
                             expected_size,
                             &expected_sha256_hex,
+                            || blocking_cancel.is_cancelled(),
                         )
                         .map_err(|e| format_user_friendly_transfer_error(&e))
                 })
@@ -917,7 +933,7 @@ impl Coordinator {
                 });
 
                 tokio::select! {
-                    _ = cancel.cancelled() => {},
+                    _ = cancel_token.cancelled() => {},
                     _ = tx_fin.send(InternalMsg::FileFinalizeFinished {
                         transfer_id: tid,
                         result: res,
@@ -944,6 +960,7 @@ impl Coordinator {
         result: Result<(), String>,
     ) {
         let removed = if let Some(active) = &mut self.active {
+            active.inbound_transfer_registry.unregister(transfer_id);
             active.active_inbound_transfers.remove(transfer_id)
         } else {
             None
@@ -1002,6 +1019,7 @@ impl Coordinator {
                         && tr.peer_id == sender_id
                         && normalize_ip(tr.peer_addr.ip()) == norm_ip
                 }) {
+            active.inbound_transfer_registry.unregister(transfer_id);
             active.active_inbound_transfers.remove(transfer_id)
         } else {
             None
@@ -1009,6 +1027,7 @@ impl Coordinator {
         if let Some(tr) = removed {
             let peer_id = tr.peer_id.clone();
             let filename = tr.filename.clone();
+            tr.cancel_token.cancel();
             drop(tr);
             self.emit(AppEvent::FileTransferFinished {
                 transfer_id: transfer_id.to_string(),
@@ -1034,6 +1053,7 @@ impl Coordinator {
         if let Some(tr) = removed {
             let peer_id = tr.peer_id.clone();
             let filename = tr.filename.clone();
+            tr.cancel_token.cancel();
             drop(tr);
             self.emit(AppEvent::FileTransferFinished {
                 transfer_id: transfer_id.to_string(),
@@ -1171,9 +1191,11 @@ impl Coordinator {
                 .collect();
             for tid in expired_inbound {
                 if let Some(tr) = active.active_inbound_transfers.remove(&tid) {
+                    active.inbound_transfer_registry.unregister(&tid);
                     let peer_id = tr.peer_id.clone();
                     let peer_addr = tr.peer_addr;
                     let filename = tr.filename.clone();
+                    tr.cancel_token.cancel();
                     drop(tr);
                     spawn_file_cancel_async(active, peer_addr, tid.clone());
                     events.push(AppEvent::FileTransferFinished {

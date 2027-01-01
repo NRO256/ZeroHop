@@ -13,6 +13,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+use crate::domain::model::MAX_FILE_TRANSFER_BYTES;
 use crate::domain::protocol::{
     FileChunkHeader, FrameKind, MAX_FILE_CHUNK_RAW_BYTES, ProtocolError, TCP_PREAMBLE_LEN,
     TcpPayload, decode_tcp_control_body, decode_tcp_file_chunk_body, encode_tcp_control_frame,
@@ -31,6 +32,65 @@ pub const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_CONCURRENT_INCOMING_TCP: usize = 64;
 pub const MAX_CONCURRENT_INCOMING_TCP_PER_IP: usize = 8;
 pub const MAX_CONCURRENT_BROADCAST_SENDS: usize = 16;
+pub const MAX_FILE_CHUNKS_PER_STREAM: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedInboundTransfer {
+    pub peer_ip: IpAddr,
+    pub sender_id: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InboundTransferRegistry {
+    inner: Arc<std::sync::RwLock<HashMap<String, AuthorizedInboundTransfer>>>,
+}
+
+impl InboundTransferRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&self, transfer_id: String, peer_ip: IpAddr, sender_id: String) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(
+            transfer_id,
+            AuthorizedInboundTransfer {
+                peer_ip: normalize_ip(peer_ip),
+                sender_id,
+            },
+        );
+    }
+
+    pub fn unregister(&self, transfer_id: &str) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(transfer_id);
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+    }
+
+    pub fn is_authorized(&self, transfer_id: &str, peer_ip: IpAddr, sender_id: &str) -> bool {
+        let norm_ip = normalize_ip(peer_ip);
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(transfer_id)
+            .is_some_and(|entry| entry.peer_ip == norm_ip && entry.sender_id == sender_id)
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum TcpReadError {
@@ -411,9 +471,12 @@ async fn handle_file_chunk_stream(
     initial_header: crate::domain::protocol::TcpFrameHeader,
     tx: &mpsc::Sender<InboundTcpEvent>,
     anomaly_limiter: &Arc<Mutex<AnomalyRateLimiter>>,
+    transfer_registry: Option<&InboundTransferRegistry>,
 ) {
     let mut current_header = initial_header;
     let mut first_stream_key: Option<(String, String)> = None;
+    let mut total_received_bytes: u64 = 0;
+    let mut chunk_count: usize = 0;
     loop {
         let mut remaining = vec![0u8; current_header.remaining_len];
         if let Err(err) = read_exact_with_timeout(stream, &mut remaining, TCP_READ_TIMEOUT).await {
@@ -423,6 +486,27 @@ async fn handle_file_chunk_stream(
 
         match decode_tcp_file_chunk_body(msg_key, &current_header, &remaining) {
             Ok((chunk_header, data)) => {
+                if let Some(registry) = transfer_registry
+                    && !registry.is_authorized(
+                        &chunk_header.transfer_id,
+                        peer_ip,
+                        &chunk_header.sender_id,
+                    )
+                {
+                    first_stream_key = None;
+                    break;
+                }
+                if data.is_empty() {
+                    break;
+                }
+                chunk_count = chunk_count.saturating_add(1);
+                if chunk_count > MAX_FILE_CHUNKS_PER_STREAM {
+                    break;
+                }
+                total_received_bytes = total_received_bytes.saturating_add(data.len() as u64);
+                if total_received_bytes > MAX_FILE_TRANSFER_BYTES {
+                    break;
+                }
                 match &first_stream_key {
                     None => {
                         first_stream_key = Some((
@@ -506,6 +590,7 @@ async fn handle_incoming_connection(
     msg_key: Zeroizing<[u8; 32]>,
     tx: mpsc::Sender<InboundTcpEvent>,
     anomaly_limiter: Arc<Mutex<AnomalyRateLimiter>>,
+    transfer_registry: Option<InboundTransferRegistry>,
 ) {
     let mut preamble = [0u8; TCP_PREAMBLE_LEN];
     if let Err(err) =
@@ -544,6 +629,7 @@ async fn handle_incoming_connection(
                 header,
                 &tx,
                 &anomaly_limiter,
+                transfer_registry.as_ref(),
             )
             .await;
         }
@@ -600,6 +686,24 @@ pub fn spawn_tcp_listener_task(
     anomaly_limiter: Arc<Mutex<AnomalyRateLimiter>>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
+    spawn_tcp_listener_task_with_transfer_registry(
+        listener,
+        msg_key,
+        tx,
+        anomaly_limiter,
+        None,
+        cancel,
+    )
+}
+
+pub fn spawn_tcp_listener_task_with_transfer_registry(
+    listener: TcpListener,
+    msg_key: Zeroizing<[u8; 32]>,
+    tx: mpsc::Sender<InboundTcpEvent>,
+    anomaly_limiter: Arc<Mutex<AnomalyRateLimiter>>,
+    transfer_registry: Option<InboundTransferRegistry>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_INCOMING_TCP));
         let ip_tracker: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>> =
@@ -651,6 +755,7 @@ pub fn spawn_tcp_listener_task(
                     let key_copy = Zeroizing::new(*msg_key);
                     let tx_clone = tx.clone();
                     let limiter_clone = Arc::clone(&anomaly_limiter);
+                    let registry_clone = transfer_registry.clone();
                     let conn_cancel = cancel.clone();
                     let norm_peer_ip = normalize_ip(remote_addr.ip());
                     conn_tasks.spawn(async move {
@@ -664,6 +769,7 @@ pub fn spawn_tcp_listener_task(
                                 key_copy,
                                 tx_clone,
                                 limiter_clone,
+                                registry_clone,
                             ) => {},
                         }
                     });

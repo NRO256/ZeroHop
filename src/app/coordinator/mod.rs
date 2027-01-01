@@ -26,7 +26,10 @@ use crate::domain::session_log::{SearchHit, SessionLog};
 use crate::domain::validation::{validate_and_normalize_display_name, validate_password};
 use crate::network::nic::{NicInfo, resolve_active_nic_from_str};
 use crate::network::rate_limit::{AnomalyRateLimiter, UdpIpRateLimiter};
-use crate::network::tcp_transport::{InboundTcpEvent, bind_tcp_listener, spawn_tcp_listener_task};
+use crate::network::tcp_transport::{
+    InboundTcpEvent, InboundTransferRegistry, bind_tcp_listener,
+    spawn_tcp_listener_task_with_transfer_registry,
+};
 use crate::network::udp_discovery::{
     DEFAULT_BEACON_INTERVAL, DEFAULT_NIC_REFRESH_INTERVAL, DEFAULT_PEER_TIMEOUT_SECS,
     bind_udp_socket, normalize_ip, send_encrypted_bye_twice,
@@ -268,7 +271,8 @@ struct ActiveSession {
     outbound_transfers: HashMap<String, OutboundTransferState>,
     pending_inbound_offers: HashMap<String, PendingInboundOffer>,
     active_inbound_transfers: HashMap<String, ActiveInboundTransfer>,
-    pending_early_deletes: HashMap<(String, String), Instant>,
+    inbound_transfer_registry: InboundTransferRegistry,
+    pending_early_deletes: HashMap<(IpAddr, String, String), Instant>,
     unlock_in_progress: bool,
     unlock_fail_count: u32,
     unlock_blocked_until: Option<Instant>,
@@ -326,8 +330,11 @@ impl ActiveSession {
             tr.cancel_token.cancel();
         }
         self.pending_inbound_offers.clear();
-        self.active_inbound_transfers.clear();
-        for ((mut sid, mut mid), _) in self.pending_early_deletes.drain() {
+        self.inbound_transfer_registry.clear();
+        for (_, tr) in self.active_inbound_transfers.drain() {
+            tr.cancel_token.cancel();
+        }
+        for ((_, mut sid, mut mid), _) in self.pending_early_deletes.drain() {
             sid.zeroize();
             mid.zeroize();
         }
@@ -872,14 +879,16 @@ impl Coordinator {
         };
 
         let mut worker_handles = Vec::new();
+        let inbound_transfer_registry = InboundTransferRegistry::new();
 
         // 1. TCP 待受タスク
         let (tcp_in_tx, mut tcp_in_rx) = mpsc::channel::<InboundTcpEvent>(128);
-        let tcp_handle = spawn_tcp_listener_task(
+        let tcp_handle = spawn_tcp_listener_task_with_transfer_registry(
             tcp_listener,
             msg_key,
             tcp_in_tx,
             Arc::clone(&anomaly_limiter),
+            Some(inbound_transfer_registry.clone()),
             cancel.clone(),
         );
         worker_handles.push(tcp_handle);
@@ -1002,6 +1011,7 @@ impl Coordinator {
             outbound_transfers: HashMap::new(),
             pending_inbound_offers: HashMap::new(),
             active_inbound_transfers: HashMap::new(),
+            inbound_transfer_registry,
             pending_early_deletes: HashMap::new(),
             unlock_in_progress: false,
             unlock_fail_count: 0,

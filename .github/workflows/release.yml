@@ -42,13 +42,15 @@ jobs:
 
       - name: Package release archive
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           New-Item -ItemType Directory -Path ZeroHop -Force | Out-Null
           Copy-Item target/release/ZeroHop.exe ZeroHop/
           Copy-Item README.md ZeroHop/
           Copy-Item README.txt ZeroHop/
           Copy-Item LICENSE ZeroHop/
-          $zipName = "ZeroHop-${{ github.ref_name }}-win-x64.zip"
+          $zipName = "ZeroHop-$env:RELEASE_TAG-win-x64.zip"
           Compress-Archive -Path ZeroHop -DestinationPath $zipName
           $hash = (Get-FileHash -Path $zipName -Algorithm SHA256).Hash.ToLower()
           "$hash  $zipName" | Set-Content -Path SHA256SUMS.txt -Encoding ascii

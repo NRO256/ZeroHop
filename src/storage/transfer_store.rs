@@ -1,7 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -16,28 +15,20 @@ use crate::domain::protocol::MAX_FILE_CHUNK_RAW_BYTES;
 use crate::domain::validation::validate_transfer_id;
 use crate::storage::cache_wipe::{clear_readonly_if_needed, overwrite_zero_best_effort};
 use crate::storage::paths::AppPaths;
+use crate::storage::rename_with_sharing_retry;
 
 const IO_BUF_BYTES: usize = MAX_FILE_CHUNK_RAW_BYTES;
 
-fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
+/// Rust 標準の `file_type().is_symlink()` を基準にシンボリックリンク（Windows の NTFS ジャンクション含む）を判定する。
+/// OneDrive クラウドファイル等のリパースポイントを誤検知しないよう `FILE_ATTRIBUTE_REPARSE_POINT` の一律拒否は行わない。
+pub(crate) fn is_symlink_metadata(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 fn ensure_not_symlink(path: &Path) -> Result<(), TransferStoreError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
-            if is_symlink_or_reparse_point(&meta) {
+            if is_symlink_metadata(&meta) {
                 return Err(TransferStoreError::Io(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "シンボリックリンク先には一時ファイルを作成できません",
@@ -52,31 +43,17 @@ fn ensure_not_symlink(path: &Path) -> Result<(), TransferStoreError> {
 
 fn shred_and_remove_file(path: &Path) {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if is_symlink_or_reparse_point(&meta) {
+        if is_symlink_metadata(&meta) {
+            if meta.is_dir() {
+                let _ = std::fs::remove_dir(path);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
             return;
         }
         clear_readonly_if_needed(path, false);
         overwrite_zero_best_effort(path, meta.len());
         let _ = std::fs::remove_file(path);
-    }
-}
-
-fn rename_with_sharing_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let delays_ms = [20u64, 40, 80];
-    let mut attempt = 0usize;
-    loop {
-        match std::fs::rename(src, dst) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                let retryable = matches!(err.raw_os_error(), Some(32 | 33));
-                if retryable && attempt < delays_ms.len() {
-                    std::thread::sleep(Duration::from_millis(delays_ms[attempt]));
-                    attempt += 1;
-                    continue;
-                }
-                return Err(err);
-            }
-        }
     }
 }
 
@@ -94,6 +71,8 @@ pub enum TransferStoreError {
     CryptoFailed,
     #[error("受信ファイルのサイズまたはSHA-256チェックサムが一致しません")]
     ChecksumMismatch,
+    #[error("ファイル転送が中止されました")]
+    Cancelled,
 }
 
 /// `TransferStoreError` を原因と推奨対処アクション付きの日本語メッセージへ変換する。
@@ -115,6 +94,7 @@ pub fn format_user_friendly_transfer_error(err: &TransferStoreError) -> String {
         TransferStoreError::ChecksumMismatch => {
             "受信ファイルの整合性検証（サイズまたはSHA-256）に失敗しました。保存は行われていません。再度送信をお試しください。".to_string()
         }
+        TransferStoreError::Cancelled => "ファイル受信は中止されました。".to_string(),
     }
 }
 
@@ -280,14 +260,42 @@ impl EncryptedTransferTempFile {
     /// 受信完了後、一時ファイルを復号しながら全体 SHA-256 を検証し、一致時のみ `dest_path` を確定する。
     /// 完了・失敗いずれの場合も一時ファイルはシュレッディング削除される。
     pub fn finalize_and_verify(
-        mut self,
+        self,
         temp_disk_key: &[u8; 32],
         dest_path: &Path,
         expected_size: u64,
         expected_sha256_hex: &str,
     ) -> Result<(), TransferStoreError> {
-        let result =
-            self.finalize_inner(temp_disk_key, dest_path, expected_size, expected_sha256_hex);
+        self.finalize_and_verify_cancellable(
+            temp_disk_key,
+            dest_path,
+            expected_size,
+            expected_sha256_hex,
+            || false,
+        )
+    }
+
+    /// キャンセル検査付きの最終検証・保存処理。
+    /// 復号ループ各回、SHA-256 照合後、および最終リネーム直前に `is_cancelled()` を確認し、
+    /// 中止検知時はステージングファイルと暗号化一時ファイルの双方をゼロ上書き削除して既存保存先を保全する。
+    pub fn finalize_and_verify_cancellable<F>(
+        mut self,
+        temp_disk_key: &[u8; 32],
+        dest_path: &Path,
+        expected_size: u64,
+        expected_sha256_hex: &str,
+        is_cancelled: F,
+    ) -> Result<(), TransferStoreError>
+    where
+        F: Fn() -> bool,
+    {
+        let result = self.finalize_inner(
+            temp_disk_key,
+            dest_path,
+            expected_size,
+            expected_sha256_hex,
+            &is_cancelled,
+        );
         self.shred_and_cleanup();
         result
     }
@@ -323,13 +331,20 @@ impl EncryptedTransferTempFile {
         )))
     }
 
-    fn finalize_inner(
+    fn finalize_inner<F>(
         &mut self,
         temp_disk_key: &[u8; 32],
         dest_path: &Path,
         expected_size: u64,
         expected_sha256_hex: &str,
-    ) -> Result<(), TransferStoreError> {
+        is_cancelled: &F,
+    ) -> Result<(), TransferStoreError>
+    where
+        F: Fn() -> bool,
+    {
+        if is_cancelled() {
+            return Err(TransferStoreError::Cancelled);
+        }
         if self.total_plain_bytes != expected_size {
             return Err(TransferStoreError::ChecksumMismatch);
         }
@@ -348,6 +363,9 @@ impl EncryptedTransferTempFile {
         let max_ct_len = MAX_FILE_CHUNK_RAW_BYTES + AEAD_TAG_LEN;
         let decrypt_res = (|| -> Result<(), TransferStoreError> {
             for chunk_idx in 0..self.next_chunk_index {
+                if is_cancelled() {
+                    return Err(TransferStoreError::Cancelled);
+                }
                 let mut len_buf = [0u8; 4];
                 file.read_exact(&mut len_buf)?;
                 let ct_len = u32::from_be_bytes(len_buf) as usize;
@@ -381,6 +399,11 @@ impl EncryptedTransferTempFile {
             return Err(err);
         }
 
+        if is_cancelled() {
+            shred_and_remove_file(&tmp_out_path);
+            return Err(TransferStoreError::Cancelled);
+        }
+
         if written_bytes != expected_size {
             shred_and_remove_file(&tmp_out_path);
             return Err(TransferStoreError::ChecksumMismatch);
@@ -393,6 +416,11 @@ impl EncryptedTransferTempFile {
         if !matched {
             shred_and_remove_file(&tmp_out_path);
             return Err(TransferStoreError::ChecksumMismatch);
+        }
+
+        if is_cancelled() {
+            shred_and_remove_file(&tmp_out_path);
+            return Err(TransferStoreError::Cancelled);
         }
 
         if let Err(err) = rename_with_sharing_retry(&tmp_out_path, dest_path) {
@@ -413,9 +441,17 @@ impl EncryptedTransferTempFile {
             drop(f);
         }
         if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
-            clear_readonly_if_needed(&self.path, false);
-            overwrite_zero_best_effort(&self.path, meta.len());
-            let _ = std::fs::remove_file(&self.path);
+            if is_symlink_metadata(&meta) {
+                if meta.is_dir() {
+                    let _ = std::fs::remove_dir(&self.path);
+                } else {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            } else {
+                clear_readonly_if_needed(&self.path, false);
+                overwrite_zero_best_effort(&self.path, meta.len());
+                let _ = std::fs::remove_file(&self.path);
+            }
         }
         // 他の転送が進行中でなければ空フォルダを掃除
         let _ = std::fs::remove_dir(&self.transfers_dir);
@@ -594,5 +630,90 @@ mod tests {
         let msg = format_user_friendly_transfer_error(&io_err);
         assert!(msg.contains("空き容量"));
         assert!(!msg.contains("disk full"));
+
+        let cancelled = format_user_friendly_transfer_error(&TransferStoreError::Cancelled);
+        assert!(cancelled.contains("中止"));
+    }
+
+    #[test]
+    fn is_symlink_metadata_accepts_regular_files_and_dirs() {
+        let base = temp_dir("symlink_check");
+        let regular_file = base.join("regular.txt");
+        std::fs::write(&regular_file, b"hello").unwrap();
+
+        let dir_meta = std::fs::symlink_metadata(&base).unwrap();
+        let file_meta = std::fs::symlink_metadata(&regular_file).unwrap();
+        assert!(!is_symlink_metadata(&dir_meta));
+        assert!(!is_symlink_metadata(&file_meta));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn finalize_and_verify_cancellable_aborts_mid_decrypt_and_before_rename() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. 復号ループ途中でのキャンセル
+        let base1 = temp_dir("cancel_decrypt");
+        let paths1 = AppPaths::from_base_dir(base1.clone());
+        let src1 = base1.join("src1.bin");
+        let dest1 = base1.join("dest1.bin");
+        std::fs::write(&dest1, b"KEEP_EXISTING_1").unwrap();
+        let payload = vec![0x5Au8; 128 * 1024];
+        std::fs::write(&src1, &payload).unwrap();
+        let (size, sha) = compute_file_sha256_streaming(&src1).unwrap();
+
+        let key = [0x44u8; 32];
+        let mut temp1 = EncryptedTransferTempFile::create(&paths1, "tr-cancel-mid").unwrap();
+        temp1
+            .append_encrypted_chunk(&key, 0, &payload[..64 * 1024])
+            .unwrap();
+        temp1
+            .append_encrypted_chunk(&key, 1, &payload[64 * 1024..])
+            .unwrap();
+        let enc_path1 = temp1.temp_path().to_path_buf();
+
+        let checks = AtomicUsize::new(0);
+        let err1 = temp1
+            .finalize_and_verify_cancellable(&key, &dest1, size, &sha, || {
+                // 開始前(1)、chunk 0(2)は通過し、chunk 1(3)でキャンセル
+                checks.fetch_add(1, Ordering::SeqCst) >= 2
+            })
+            .unwrap_err();
+        assert!(matches!(err1, TransferStoreError::Cancelled));
+        assert_eq!(std::fs::read(&dest1).unwrap(), b"KEEP_EXISTING_1");
+        assert!(!enc_path1.exists());
+        assert!(!base1.join(".zhop_recv_tr-cancel-mid.tmp").exists());
+        assert!(!paths1.cache_dir().exists());
+        let _ = std::fs::remove_dir_all(&base1);
+
+        // 2. SHA-256 照合後・最終リネーム直前でのキャンセル
+        let base2 = temp_dir("cancel_rename");
+        let paths2 = AppPaths::from_base_dir(base2.clone());
+        let dest2 = base2.join("dest2.bin");
+        std::fs::write(&dest2, b"KEEP_EXISTING_2").unwrap();
+
+        let mut temp2 = EncryptedTransferTempFile::create(&paths2, "tr-cancel-rename").unwrap();
+        temp2
+            .append_encrypted_chunk(&key, 0, &payload[..64 * 1024])
+            .unwrap();
+        temp2
+            .append_encrypted_chunk(&key, 1, &payload[64 * 1024..])
+            .unwrap();
+        let enc_path2 = temp2.temp_path().to_path_buf();
+
+        let checks2 = AtomicUsize::new(0);
+        let err2 = temp2
+            .finalize_and_verify_cancellable(&key, &dest2, size, &sha, || {
+                // 開始前(0), chunk0(1), chunk1(2), 復号後(3)を通過し、リネーム直前(4)でキャンセル
+                checks2.fetch_add(1, Ordering::SeqCst) >= 4
+            })
+            .unwrap_err();
+        assert!(matches!(err2, TransferStoreError::Cancelled));
+        assert_eq!(std::fs::read(&dest2).unwrap(), b"KEEP_EXISTING_2");
+        assert!(!enc_path2.exists());
+        assert!(!base2.join(".zhop_recv_tr-cancel-rename.tmp").exists());
+        assert!(!paths2.cache_dir().exists());
+        let _ = std::fs::remove_dir_all(&base2);
     }
 }

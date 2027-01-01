@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -108,6 +109,14 @@ pub struct SessionLog {
     max_messages_per_thread: usize,
     next_seq: u64,
     threads: HashMap<ThreadKey, VecDeque<StoredMessage>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerDeleteOutcome {
+    Deleted,
+    NotFound,
+    RejectedMismatch,
+    AlreadyDeleted,
 }
 
 impl SessionLog {
@@ -313,6 +322,70 @@ impl SessionLog {
         };
         self.apply_byte_delta(delta);
         true
+    }
+
+    pub fn check_peer_delete_eligibility(
+        &self,
+        thread: &ThreadKey,
+        message_id: &str,
+        expected_sender_id: &str,
+        expected_sender_ip: IpAddr,
+    ) -> PeerDeleteOutcome {
+        let Some(queue) = self.threads.get(thread) else {
+            return PeerDeleteOutcome::NotFound;
+        };
+        let Some(stored) = queue
+            .iter()
+            .rev()
+            .find(|entry| entry.message.message_id == message_id)
+        else {
+            return PeerDeleteOutcome::NotFound;
+        };
+        if stored.message.sender_id != expected_sender_id
+            || stored.message.sender_ip != Some(expected_sender_ip)
+        {
+            return PeerDeleteOutcome::RejectedMismatch;
+        }
+        if stored.message.is_deleted {
+            return PeerDeleteOutcome::AlreadyDeleted;
+        }
+        PeerDeleteOutcome::Deleted
+    }
+
+    pub fn mark_message_deleted_from_peer(
+        &mut self,
+        thread: &ThreadKey,
+        message_id: &str,
+        expected_sender_id: &str,
+        expected_sender_ip: IpAddr,
+    ) -> PeerDeleteOutcome {
+        let delta = {
+            let Some(queue) = self.threads.get_mut(thread) else {
+                return PeerDeleteOutcome::NotFound;
+            };
+            let Some(stored) = queue
+                .iter_mut()
+                .rev()
+                .find(|entry| entry.message.message_id == message_id)
+            else {
+                return PeerDeleteOutcome::NotFound;
+            };
+            if stored.message.sender_id != expected_sender_id
+                || stored.message.sender_ip != Some(expected_sender_ip)
+            {
+                return PeerDeleteOutcome::RejectedMismatch;
+            }
+            if stored.message.is_deleted {
+                return PeerDeleteOutcome::AlreadyDeleted;
+            }
+            stored.message.body.zeroize();
+            stored.message.body = DELETED_MESSAGE_PLACEHOLDER.to_string();
+            stored.message.reply_to = None;
+            stored.message.is_deleted = true;
+            stored.message.recalculate_approx_bytes()
+        };
+        self.apply_byte_delta(delta);
+        PeerDeleteOutcome::Deleted
     }
 
     pub fn refresh_message_timestamp(

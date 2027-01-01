@@ -241,6 +241,8 @@ pub struct InMemoryChatMessage {
     pub message_id: String,
     pub sender_id: String,
     pub sender_name: String,
+    #[zeroize(skip)]
+    pub sender_ip: Option<IpAddr>,
     pub body: String,
     pub timestamp: i64,
     pub delivery: DeliveryState,
@@ -262,6 +264,7 @@ impl InMemoryChatMessage {
             message_id: message_id.into(),
             sender_id: sender_id.into(),
             sender_name: sender_name.into(),
+            sender_ip: None,
             body: body.into(),
             timestamp,
             delivery,
@@ -271,6 +274,11 @@ impl InMemoryChatMessage {
         };
         msg.approx_bytes = msg.compute_approx_bytes();
         msg
+    }
+
+    pub fn with_sender_ip(mut self, sender_ip: Option<IpAddr>) -> Self {
+        self.sender_ip = sender_ip;
+        self
     }
 
     pub fn with_reply_to(mut self, reply_to: Option<ReplyReference>) -> Self {

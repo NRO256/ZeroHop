@@ -270,8 +270,12 @@ pub(crate) fn export_current_chat_log(hwnd_parent: HWND) {
 
     let notice_msg = if let Some(path) = picked {
         let exported_at = format_unix_datetime(now_secs);
-        let text = format_chat_log_export_text(&thread_label, &exported_at, &messages);
-        let write_res = std::fs::write(&path, text.as_bytes());
+        let text = Zeroizing::new(format_chat_log_export_text(
+            &thread_label,
+            &exported_at,
+            &messages,
+        ));
+        let write_res = zerohop::storage::atomic_write_secret_bytes(&path, text.as_bytes());
         drop(text);
         Some(match write_res {
             Ok(()) => format!("会話ログを保存しました: {}", path.display()),

@@ -1055,6 +1055,19 @@ pub(crate) fn pick_open_file_dialog(owner: HWND) -> Option<PathBuf> {
     (ok != 0).then(|| extract_ofn_path(&file_buf)).flatten()
 }
 
+fn truncate_utf16_boundary(text: &str, max_units: usize) -> Vec<u16> {
+    let mut units = Vec::with_capacity(max_units.min(text.len()));
+    for ch in text.chars() {
+        let needed = ch.len_utf16();
+        if units.len() + needed > max_units {
+            break;
+        }
+        let mut buf = [0u16; 2];
+        units.extend_from_slice(ch.encode_utf16(&mut buf));
+    }
+    units
+}
+
 fn pick_save_dialog_with_filter(
     owner: HWND,
     default_filename: &str,
@@ -1063,7 +1076,7 @@ fn pick_save_dialog_with_filter(
     def_ext_utf16: Option<&[u16]>,
 ) -> Option<PathBuf> {
     let mut file_buf = vec![0u16; 4096];
-    let default_units: Vec<u16> = default_filename.encode_utf16().take(255).collect();
+    let default_units = truncate_utf16_boundary(default_filename, 255);
     file_buf[..default_units.len()].copy_from_slice(&default_units);
 
     let title_w = to_wide(title);
@@ -1278,5 +1291,23 @@ mod tests {
             false
         }));
         assert_eq!(calls3, 3);
+    }
+
+    #[test]
+    fn truncate_utf16_boundary_never_splits_surrogate_pairs() {
+        // 254 個の ASCII ('a') + サロゲートペア絵文字 '😀' (2 UTF-16 units) -> 上限 255 では絵文字を分断せず 254 units で打ち切る
+        let boundary_str = format!("{}😀tail.txt", "a".repeat(254));
+        let truncated = super::truncate_utf16_boundary(&boundary_str, 255);
+        assert_eq!(truncated.len(), 254);
+        assert_eq!(String::from_utf16(&truncated).unwrap(), "a".repeat(254));
+
+        // 253 個の ASCII ('a') + '😀' (2 UTF-16 units) -> ちょうど 255 units で収まる
+        let fit_str = format!("{}😀tail.txt", "a".repeat(253));
+        let fit = super::truncate_utf16_boundary(&fit_str, 255);
+        assert_eq!(fit.len(), 255);
+        assert_eq!(
+            String::from_utf16(&fit).unwrap(),
+            format!("{}😀", "a".repeat(253))
+        );
     }
 }

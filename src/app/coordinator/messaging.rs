@@ -16,6 +16,7 @@ use crate::domain::model::{
     ReplyReference, ThreadKey, UserStatus,
 };
 use crate::domain::protocol::TcpPayload;
+use crate::domain::session_log::PeerDeleteOutcome;
 use crate::domain::validation::{
     contains_mention, sanitize_reply_reference, validate_and_normalize_display_name,
     validate_chat_body, validate_identifier, validate_received_chat_body,
@@ -41,34 +42,41 @@ struct InboundChatArgs<'a> {
 }
 
 fn record_pending_early_delete(
-    map: &mut HashMap<(String, String), Instant>,
+    map: &mut HashMap<(IpAddr, String, String), Instant>,
+    peer_ip: IpAddr,
     sender_id: &str,
     message_id: &str,
     now: Instant,
 ) {
+    let norm_ip = normalize_ip(peer_ip);
     let ttl = Duration::from_secs(DEFAULT_TIMESTAMP_WINDOW_SECS as u64);
     map.retain(|_, ts| now.saturating_duration_since(*ts) <= ttl);
     if map.len() >= MAX_PENDING_EARLY_DELETES
-        && let Some((mut old_sid, mut old_mid)) = map
+        && let Some((old_ip, mut old_sid, mut old_mid)) = map
             .iter()
             .min_by_key(|(_, ts)| **ts)
             .map(|(k, _)| k.clone())
     {
-        map.remove(&(old_sid.clone(), old_mid.clone()));
+        map.remove(&(old_ip, old_sid.clone(), old_mid.clone()));
         old_sid.zeroize();
         old_mid.zeroize();
     }
-    map.insert((sender_id.to_string(), message_id.to_string()), now);
+    map.insert(
+        (norm_ip, sender_id.to_string(), message_id.to_string()),
+        now,
+    );
 }
 
 fn take_pending_early_delete(
-    map: &mut HashMap<(String, String), Instant>,
+    map: &mut HashMap<(IpAddr, String, String), Instant>,
+    peer_ip: IpAddr,
     sender_id: &str,
     message_id: &str,
     now: Instant,
 ) -> bool {
+    let norm_ip = normalize_ip(peer_ip);
     let ttl = Duration::from_secs(DEFAULT_TIMESTAMP_WINDOW_SECS as u64);
-    let key = (sender_id.to_string(), message_id.to_string());
+    let key = (norm_ip, sender_id.to_string(), message_id.to_string());
     let Some(recorded_at) = map.remove(&key) else {
         return false;
     };
@@ -301,8 +309,10 @@ impl Coordinator {
             } else {
                 ThreadKey::Peer(sender_id.to_string())
             };
+            let norm_ip = normalize_ip(peer_ip);
             let early_deleted = take_pending_early_delete(
                 &mut active.pending_early_deletes,
+                norm_ip,
                 sender_id,
                 message_id,
                 Instant::now(),
@@ -331,6 +341,7 @@ impl Coordinator {
                 timestamp,
                 DeliveryState::Received,
             )
+            .with_sender_ip(Some(norm_ip))
             .with_reply_to(effective_reply_to);
             if early_deleted {
                 chat_msg.is_deleted = true;
@@ -467,13 +478,26 @@ impl Coordinator {
             {
                 return;
             }
+            let norm_ip = normalize_ip(peer_ip);
             if let Some(peer) = active.peers.get(sender_id)
-                && normalize_ip(peer.ip) != normalize_ip(peer_ip)
+                && normalize_ip(peer.ip) != norm_ip
             {
                 return;
             }
 
-            let replay_key = format!("del:{message_id}");
+            let thread = if is_broadcast {
+                ThreadKey::Broadcast
+            } else {
+                ThreadKey::Peer(sender_id.to_string())
+            };
+            let pre_check = super::with_shared_log_read(&self.shared_log, |log_guard| {
+                log_guard.check_peer_delete_eligibility(&thread, message_id, sender_id, norm_ip)
+            });
+            if pre_check == PeerDeleteOutcome::RejectedMismatch {
+                return;
+            }
+
+            let replay_key = format!("del:{norm_ip}:{message_id}");
             if super::check_replay_or_report(
                 active,
                 super::ReplayCheckContext {
@@ -491,27 +515,27 @@ impl Coordinator {
                 return;
             }
 
-            {
-                let thread = if is_broadcast {
-                    ThreadKey::Broadcast
-                } else {
-                    ThreadKey::Peer(sender_id.to_string())
-                };
-                super::with_shared_log_write(&self.shared_log, |log_guard| {
-                    if log_guard.mark_message_deleted(&thread, message_id, sender_id) {
+            super::with_shared_log_write(&self.shared_log, |log_guard| {
+                match log_guard
+                    .mark_message_deleted_from_peer(&thread, message_id, sender_id, norm_ip)
+                {
+                    PeerDeleteOutcome::Deleted => {
                         let new_count = log_guard.thread_len(&thread);
                         let total_log_bytes = log_guard.current_total_bytes();
                         updated = Some((thread, new_count, total_log_bytes));
-                    } else {
+                    }
+                    PeerDeleteOutcome::NotFound => {
                         record_pending_early_delete(
                             &mut active.pending_early_deletes,
+                            norm_ip,
                             sender_id,
                             message_id,
                             Instant::now(),
                         );
                     }
-                });
-            }
+                    PeerDeleteOutcome::RejectedMismatch | PeerDeleteOutcome::AlreadyDeleted => {}
+                }
+            });
         }
 
         if let Some((thread, new_count, total_log_bytes)) = updated {

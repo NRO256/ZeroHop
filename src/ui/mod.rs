@@ -1113,8 +1113,15 @@ fn clear_window_text_if_nonempty(hwnd: HWND) {
     }
 }
 
+fn is_safe_external_https_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    !rest.is_empty() && !url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
 fn open_external_url(hwnd: HWND, url: &str, err_title: &str) {
-    if !url.starts_with("https://") {
+    if !is_safe_external_https_url(url) {
         return;
     }
     if with_state(|s| s.modal_open).unwrap_or(true) {
@@ -2146,5 +2153,19 @@ mod tests {
         assert_eq!(screen.top, 90);
         assert_eq!(screen.right, 960);
         assert_eq!(screen.bottom, 690);
+    }
+
+    #[test]
+    fn is_safe_external_https_url_rejects_empty_scheme_whitespace_and_control_chars() {
+        assert!(is_safe_external_https_url(
+            "https://nro256.github.io/portal/"
+        ));
+        assert!(!is_safe_external_https_url("https://"));
+        assert!(!is_safe_external_https_url("http://example.com/"));
+        assert!(!is_safe_external_https_url("https://example.com/a b"));
+        assert!(!is_safe_external_https_url("https://example.com/\tpath"));
+        assert!(!is_safe_external_https_url("https://example.com/\r\n"));
+        assert!(!is_safe_external_https_url("https://example.com/\0evil"));
+        assert!(!is_safe_external_https_url("javascript:alert(1)"));
     }
 }
