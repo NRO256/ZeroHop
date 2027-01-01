@@ -177,6 +177,10 @@ async fn delete_own_message_syncs_to_peer_and_rejects_deleting_others_message() 
     let bob_msg_id_on_alice = alice_msgs[1].message_id.clone();
 
     // 3. Alice が自分の投稿を削除 -> Bob 側へも同期されプレースホルダへ置換される
+    // 先行する送受信イベント（Bob 自身の SendChat に伴う ThreadUpdated 等）を先に掃き出す
+    while rx_a.try_recv().is_ok() {}
+    while rx_b.try_recv().is_ok() {}
+
     alice
         .cmd_tx
         .send(UiCommand::DeleteMessage {
@@ -192,6 +196,10 @@ async fn delete_own_message_syncs_to_peer_and_rejects_deleting_others_message() 
     .await;
     wait_for_event(&rx_b, Duration::from_secs(5), |ev| {
         matches!(ev, AppEvent::ThreadUpdated { .. })
+            && bob
+                .log_reader
+                .with_message(&alice_thread_on_bob, 0, |m| m.is_deleted)
+                .unwrap_or(false)
     })
     .await;
 
